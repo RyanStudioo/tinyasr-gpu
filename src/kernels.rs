@@ -91,6 +91,10 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     let (n, k) = (b.n, b.k);
     assert!(a.len() >= m * k);
     let mut out = crate::pool::any(m * n); // every value is written
+    if m == 1 && matvec_eligible(b) {
+        matvec::<true>(&a[..k], b, bias, &mut out[..n]);
+        return out;
+    }
     gemm_rows(&a[..m * k], b, bias, &mut out);
     out
 }
@@ -98,11 +102,94 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
 /// `gemm` into out (m x n, written whole).
 pub fn gemm_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     assert!(a.len() >= m * b.k && out.len() == m * b.n);
+    if m == 1 && matvec_eligible(b) {
+        matvec::<false>(&a[..b.k], b, bias, &mut out[..b.n]);
+        return;
+    }
     gemm_rows(&a[..m * b.k], b, bias, out);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+fn matvec<const FMA: bool>(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    let (n, k) = (b.n, b.k);
+    let np = n / NR;
+    let threads = crate::par::threads();
+    let work = n * k;
+    if threads > 1 && work >= (1 << 15) && np >= 2 {
+        let pg = np.div_ceil(threads).max(1);
+        let tasks = np.div_ceil(pg);
+        if tasks > 1 {
+            struct Out(*mut f32);
+            // SAFETY: tasks write disjoint output columns.
+            unsafe impl Sync for Out {}
+            impl Out {
+                #[inline]
+                fn get(&self) -> *mut f32 {
+                    self.0
+                }
+            }
+            let op = Out(out.as_mut_ptr());
+            let a = &a[..k];
+            crate::par::run(tasks, &|grp| {
+                let (jp0, jp1) = (grp * pg, ((grp + 1) * pg).min(np));
+                // SAFETY: AVX-512 detected on this CPU; panels and output columns are disjoint and in bounds.
+                unsafe { x86::matvec_avx512_range::<FMA>(a, k, &b.data, bias, n, jp0, jp1, op.get()) };
+            });
+            return;
+        }
+    }
+    // SAFETY: AVX-512 detected on this CPU; matvec checks the panel layout.
+    unsafe { x86::matvec_avx512_range::<FMA>(a, k, &b.data, bias, n, 0, np, out.as_mut_ptr()) };
+}
+
+#[inline]
+fn matvec_eligible(b: &Packed) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        b.n % NR == 0 && x86() == X86::Avx512
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = b;
+        false
+    }
+}
+
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
-    blocked(a, b, bias, out);
+    blocked(a, b, bias, out, false);
+}
+
+/// `gemm` with FMA micro-kernels on AVX-512 (VAD only: one rounding per multiply-add).
+pub fn gemm_fma(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
+    let (n, k) = (b.n, b.k);
+    assert!(a.len() >= m * k);
+    let mut out = crate::pool::any(m * n);
+    if m == 1 && matvec_eligible(b) {
+        matvec::<false>(&a[..k], b, bias, &mut out[..n]);
+        return out;
+    }
+    gemm_rows_fma(&a[..m * k], b, bias, &mut out);
+    out
+}
+
+/// `gemm_into` with FMA micro-kernels (VAD only).
+pub fn gemm_fma_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    assert!(a.len() >= m * b.k && out.len() == m * b.n);
+    if m == 1 && matvec_eligible(b) {
+        matvec::<true>(&a[..b.k], b, bias, &mut out[..b.n]);
+        return;
+    }
+    gemm_rows_fma(&a[..m * b.k], b, bias, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn gemm_rows_fma(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    blocked(a, b, bias, out, x86() == X86::Avx512);
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn gemm_rows_fma(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    blocked(a, b, bias, out, false);
 }
 
 /// Weights as panels of NR output columns, k-major inside a panel (see `Packed`).
@@ -134,11 +221,71 @@ impl Panels for Packed {
 
 /// The cache-blocked loop around the micro-kernel: blocks of MB rows of `a`, one weight panel at a time.
 #[inline(never)]
-fn blocked(a: &[f32], b: &(dyn Panels + Sync), bias: Option<&[f32]>, out: &mut [f32]) {
+#[allow(unsafe_code)]
+fn blocked(a: &[f32], b: &(dyn Panels + Sync), bias: Option<&[f32]>, out: &mut [f32], fma: bool) {
     let (n, k) = (b.n(), b.k());
     let m = a.len() / k;
-    // blocks of rows are independent: one task each
+    let np = n.div_ceil(NR);
+    let work = m * n * k;
+    let threads = crate::par::threads();
     let mb = crate::par::block_rows(m, MB);
+    // Few rows: groups of output panels across threads, further split in row blocks when panels alone leave cores
+    // idle (each task writes disjoint output columns; quantized-panel scratch is widened once per task).
+    if threads > 1 && np >= 2 && work >= (1 << 17) {
+        let pg = np.div_ceil(2 * threads).max(1);
+        let p_tasks = np.div_ceil(pg);
+        let rblocks = if p_tasks < threads { (threads.div_ceil(p_tasks)).min(m.div_ceil(8)).max(1) } else { 1 };
+        let tasks = p_tasks * rblocks;
+        if tasks > m.div_ceil(mb) {
+            struct Out(*mut f32);
+            // SAFETY: tasks write disjoint output columns (j0..j1 of every row).
+            unsafe impl Sync for Out {}
+            impl Out {
+                #[inline]
+                fn get(&self) -> *mut f32 {
+                    self.0
+                }
+            }
+            let op = Out(out.as_mut_ptr());
+            let row_per = m.div_ceil(rblocks);
+            crate::par::run(tasks, &|tid| {
+                let grp = tid / rblocks;
+                let rb = tid % rblocks;
+                let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
+                let r0 = rb * row_per;
+                if r0 >= m {
+                    return;
+                }
+                let r1 = (r0 + row_per).min(m);
+                let nrows = r1 - r0;
+                let a = &a[r0 * k..r1 * k];
+                let mut scratch = vec![0f32; if b.widens() { k * NR } else { 0 }];
+                for jp in jp0..jp1 {
+                    let panel = b.panel(jp, &mut scratch);
+                    let j0 = jp * NR;
+                    let cols = NR.min(n - j0);
+                    let mut init = [0f32; NR];
+                    if let Some(bias) = bias {
+                        init[..cols].copy_from_slice(&bias[j0..j0 + cols]);
+                    }
+                    // SAFETY: this task's columns j0..j0 + cols of rows r0..r1 (disjoint, in bounds).
+                    let o = unsafe { core::slice::from_raw_parts_mut(op.get().add(r0 * n + j0), nrows * n - j0) };
+                    #[cfg(target_arch = "x86_64")]
+                    // SAFETY: the level was detected on this CPU (`x86`).
+                    match x86() {
+                        X86::Avx512 if fma => unsafe { x86::rows_avx512_fma(a, k, panel, &init, o, n, cols) },
+                        X86::Avx512 => unsafe { x86::rows_avx512(a, k, panel, &init, o, n, cols) },
+                        X86::Avx2 | X86::Avx => unsafe { x86::rows_avx(a, k, panel, &init, o, n, cols) },
+                        X86::Sse2 => rows(a, k, panel, &init, o, n, cols),
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    rows(a, k, panel, &init, o, n, cols);
+                }
+            });
+            return;
+        }
+    }
+    // blocks of rows are independent: one task each
     crate::par::chunks_mut(out, mb * n, m * n * k, |blk, out| {
         let i0 = blk * mb;
         let i1 = (i0 + mb).min(m);
@@ -156,6 +303,7 @@ fn blocked(a: &[f32], b: &(dyn Panels + Sync), bias: Option<&[f32]>, out: &mut [
             #[allow(unsafe_code)]
             // SAFETY: the level was detected on this CPU (`x86`)
             match x86() {
+                X86::Avx512 if fma => unsafe { x86::rows_avx512_fma(&a[i0 * k..i1 * k], k, panel, &init, o, n, cols) },
                 X86::Avx512 => unsafe { x86::rows_avx512(&a[i0 * k..i1 * k], k, panel, &init, o, n, cols) },
                 X86::Avx2 | X86::Avx => unsafe { x86::rows_avx(&a[i0 * k..i1 * k], k, panel, &init, o, n, cols) },
                 X86::Sse2 => rows(&a[i0 * k..i1 * k], k, panel, &init, o, n, cols),
@@ -812,7 +960,38 @@ pub fn dec_conv_g4(w: &[f32], rows: &[f32], d: usize, k1: usize, out: &mut [f32]
         wasm::dec_conv_g4(w, rows, d, k1, out);
         return;
     }
-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    // SAFETY: SSE2 is part of the x86-64 baseline; all accesses are within the slices asserted above.
+    unsafe {
+        use core::arch::x86_64::*;
+        let ng = d / 4;
+        let wp0 = w.as_ptr();
+        let rp0 = rows.as_ptr();
+        let op = out.as_mut_ptr();
+        let zero = _mm_setzero_ps();
+        for g in 0..ng {
+            let mut acc = zero;
+            let mut wp = wp0.add(g * k1 * 16);
+            let mut rp = rp0.add(g * 4);
+            for _ in 0..k1 {
+                let (x0, x1, x2, x3) = (*rp, *rp.add(1), *rp.add(2), *rp.add(3));
+                let w0 = _mm_loadu_ps(wp);
+                let w1 = _mm_loadu_ps(wp.add(4));
+                let w2 = _mm_loadu_ps(wp.add(8));
+                let w3 = _mm_loadu_ps(wp.add(12));
+                acc = _mm_add_ps(acc, _mm_mul_ps(w0, _mm_set1_ps(x0)));
+                acc = _mm_add_ps(acc, _mm_mul_ps(w1, _mm_set1_ps(x1)));
+                acc = _mm_add_ps(acc, _mm_mul_ps(w2, _mm_set1_ps(x2)));
+                acc = _mm_add_ps(acc, _mm_mul_ps(w3, _mm_set1_ps(x3)));
+                wp = wp.add(16);
+                rp = rp.add(d);
+            }
+            _mm_storeu_ps(op.add(g * 4), _mm_max_ps(acc, zero));
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     {
         let ng = d / 4;
         for g in 0..ng {
@@ -1318,6 +1497,25 @@ pub fn vector<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// One LSTM cell update (gates i, f, g, o in `row`/`gh` layout 4 x hsz) in place on `h`, `c`.
+pub fn lstm_update(h: &mut [f32], c: &mut [f32], row: &[f32], gh: &[f32], hsz: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if x86() == X86::Avx512 {
+        // SAFETY: AVX-512F detected on this CPU; slices have 4*hsz and hsz elements (caller).
+        #[allow(unsafe_code)]
+        unsafe {
+            x86::lstm_update_avx512(h, c, row, gh, hsz);
+        }
+        return;
+    }
+    for j in 0..hsz {
+        let g = |k: usize| row[k * hsz + j] + gh[k * hsz + j];
+        let (ii, ff, gg, oo) = (sigmoid(g(0)), sigmoid(g(1)), tanh(g(2)), sigmoid(g(3)));
+        c[j] = ff * c[j] + ii * gg;
+        h[j] = oo * tanh(c[j]);
+    }
+}
+
 /// x = f(x) for every value, vectorized (`vector`).
 #[inline(always)]
 pub fn map(x: &mut [f32], f: impl Fn(f32) -> f32) {
@@ -1327,9 +1525,68 @@ pub fn map(x: &mut [f32], f: impl Fn(f32) -> f32) {
 /// log(sum(e^v)) of v with its maximum m (the exponentials vectorized, summed in order).
 #[inline(always)]
 pub fn log_sum_exp(v: &[f32], m: f32) -> f32 {
-    let mut e = vec![0f32; v.len()];
-    vector(#[inline(always)] || e.iter_mut().zip(v).for_each(|(e, x)| *e = exp(x - m)));
-    m + e.iter().sum::<f32>().ln()
+    #[cfg(target_arch = "x86_64")]
+    if x86() == X86::Avx512 {
+        // SAFETY: AVX-512F detected on this CPU.
+        #[allow(unsafe_code)]
+        return unsafe { x86::log_sum_exp_avx512(v, m) };
+    }
+    // vectorized exp in small stack chunks, summed left to right in the original order (no heap buffer)
+    let mut sum = 0f32;
+    let mut buf = [0f32; 64];
+    let mut i = 0;
+    while i < v.len() {
+        let n = (v.len() - i).min(64);
+        let src = &v[i..i + n];
+        vector(#[inline(always)] || {
+            for k in 0..n {
+                buf[k] = exp(src[k] - m);
+            }
+        });
+        for k in 0..n {
+            sum += buf[k];
+        }
+        i += n;
+    }
+    m + sum.ln()
+}
+
+/// Top-k (value, index) of `v` highest first, ties by lowest index. Modifies `v` temporarily and restores it.
+pub fn top_k(v: &mut [f32], k: usize, out: &mut [(f32, u32)]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if x86() == X86::Avx512 {
+        #[allow(unsafe_code)]
+        // SAFETY: AVX-512F detected on this CPU.
+        return unsafe { x86::top_k_avx512(v, k, out) };
+    }
+    let n = v.len();
+    let kk = k.min(n).min(out.len()).min(16);
+    let mut chosen: [(u32, f32); 16] = [(0, 0.0); 16];
+    for t in 0..kk {
+        let mut best = f32::NEG_INFINITY;
+        let mut besti = usize::MAX;
+        for (i, &val) in v.iter().enumerate() {
+            if val > best {
+                best = val;
+                besti = i;
+            }
+        }
+        if besti == usize::MAX {
+            break;
+        }
+        chosen[t] = (besti as u32, best);
+        v[besti] = f32::NEG_INFINITY;
+    }
+    let mut cnt = 0;
+    for t in 0..kk {
+        if chosen[t].0 as usize >= n {
+            break;
+        }
+        out[t] = (chosen[t].1, chosen[t].0);
+        v[chosen[t].0 as usize] = chosen[t].1;
+        cnt += 1;
+    }
+    cnt
 }
 
 #[inline(always)]
@@ -1670,7 +1927,7 @@ impl Quant {
                 self.gemm_small(a, m, bias, &mut out);
                 return out;
             }
-            blocked(a, self, bias, &mut out);
+            blocked(a, self, bias, &mut out, false);
             return out;
         }
         #[cfg(target_arch = "x86_64")]
@@ -1781,10 +2038,20 @@ impl Quant {
     fn gemm_x86(&self, a: &[f32], m: usize, bias: Option<&[f32]>, out: &mut [f32]) {
         let (n, k, g) = (self.n, self.k, self.group);
         let np = n.div_ceil(8);
-        let mut init = vec![0f32; np * 8];
-        if let Some(b) = bias {
-            init[..n].copy_from_slice(&b[..n]);
-        }
+        let pad = np * 8 - n;
+        let mut init_buf: Vec<f32>;
+        let init: &[f32] = match bias {
+            Some(b) if pad == 0 && b.len() >= n => &b[..n],
+            Some(b) => {
+                init_buf = vec![0f32; np * 8];
+                init_buf[..n].copy_from_slice(&b[..n]);
+                &init_buf
+            }
+            None => {
+                init_buf = vec![0f32; np * 8];
+                &init_buf
+            }
+        };
         let work = m * n * k;
         let kern = int_x86();
         const MBX: usize = 32; // rows per cache block
@@ -1796,23 +2063,24 @@ impl Quant {
             assert!(out.len() >= m * n);
             // every task writes its own columns of out
             struct Out(*mut f32);
-            // SAFETY: the tasks write disjoint columns, and out outlives them (`map` returns when all are done).
+            // SAFETY: the tasks write disjoint columns, and out outlives them (`run` returns when all are done).
             #[allow(unsafe_code)]
             unsafe impl Sync for Out {}
             let o = Out(out.as_mut_ptr());
-            crate::par::map(np.div_ceil(pg), work, |grp| {
+            let tasks = np.div_ceil(pg);
+            crate::par::run(tasks, &|grp| {
                 let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
                 let o = &o;
                 // SAFETY: columns jp0 * 8.. (up to n) of the m rows of out (asserted), this task's alone.
                 #[allow(unsafe_code)]
-                unsafe { x86::int_raw(kern, self, &act, &init, jp0, jp1, ((jp1 - jp0) * 8).min(n - jp0 * 8), o.0.add(jp0 * 8), n) }
+                unsafe { x86::int_raw(kern, self, &act, init, jp0, jp1, ((jp1 - jp0) * 8).min(n - jp0 * 8), o.0.add(jp0 * 8), n) }
             });
             return;
         }
         crate::par::chunks_mut(out, mb * n, work, |blk, out| {
             let (r0, rows) = (blk * mb, out.len() / n);
             let act = ActX::new(&a[r0 * k..(r0 + rows) * k], rows, k, g);
-            x86::int(kern, self, &act, &init, 0, np, n, out, n);
+            x86::int(kern, self, &act, init, 0, np, n, out, n);
         });
     }
 
@@ -3961,6 +4229,8 @@ pub struct QuantF {
     s: Vec<f32>, // ceil(n / NR) * NR
     /// The weights for the integer kernels instead (then `q`, `s` are empty): see `QuantF::new`.
     wide: Option<Quant>,
+    /// x86-64 fast path for few-row decoding: int8 weights for the VNNI integer kernels (activations 8-bit).
+    vi8: Option<Quant>,
 }
 
 impl QuantF {
@@ -3977,8 +4247,16 @@ impl QuantF {
     /// `wide`: for the integer kernels (see `new`); else multiplied in f32.
     fn new_as(n: usize, k: usize, wide: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
         if wide {
-            return QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: Some(Quant::new(n, k, k, false, code, |j, _| scale(j))) };
+            return QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: Some(Quant::new(n, k, k, false, code, |j, _| scale(j))), vi8: None };
         }
+        #[cfg(target_arch = "x86_64")]
+        let vi8 = if k % 16 == 0 && k >= 512 && n >= 512 && path() == Path::X86 {
+            Some(Quant::new(n, k, k, false, &code, |j, _| scale(j)))
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let vi8 = None;
         let mut q = vec![0i8; n.div_ceil(NR) * k * NR];
         let mut s = vec![0f32; n.div_ceil(NR) * NR];
         for j in 0..n {
@@ -3988,7 +4266,7 @@ impl QuantF {
             }
             s[j] = scale(j);
         }
-        QuantF { n, k, q, s, wide: None }
+        QuantF { n, k, q, s, wide: None, vi8 }
     }
 
     fn gemm(&self, a: &[f32], m: usize, bias: Option<&[f32]>) -> Vec<f32> {
@@ -3996,55 +4274,72 @@ impl QuantF {
         if let Some(w) = &self.wide {
             return w.gemm_wide(a, m, bias);
         }
-        let mut out = vec![0.0; m * self.n];
+        #[cfg(target_arch = "x86_64")]
+        if m <= 8 {
+            #[cfg(feature = "std")]
+            let force_f32 = {
+                static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *F.get_or_init(|| std::env::var("TINYASR_QF_F32").as_deref() == Ok("1"))
+            };
+            #[cfg(not(feature = "std"))]
+            let force_f32 = false;
+            if !force_f32 {
+                if let Some(w) = &self.vi8 {
+                    return w.gemm(a, m, bias);
+                }
+            }
+        }
+        let mut out = crate::pool::any(m * self.n);
         if m <= 8 {
             // few rows (decoding): widen in registers instead of a scratch panel per call; groups of panels are
-            // independent (one task each when worth it), each into its own columns
+            // independent (one task each when worth it) and write their own disjoint columns of `out` directly
             let (n, k) = (self.n, self.k);
             let np = n.div_ceil(NR);
             const PG: usize = 8; // panels per task
-            let cols = crate::par::map(np.div_ceil(PG), m * n * k, |grp| {
+            struct Out(*mut f32);
+            #[allow(unsafe_code)]
+            // SAFETY: tasks only write disjoint output columns (j0..j1 of every row).
+            unsafe impl Sync for Out {}
+            let op = Out(out.as_mut_ptr());
+            let tasks = np.div_ceil(PG);
+            let work = m * n * k;
+            let run = |grp: usize| {
                 let (jp0, jp1) = (grp * PG, (grp * PG + PG).min(np));
-                let w = (jp1 - jp0) * NR;
-                let mut o = vec![0f32; m * w];
+                let o = &op;
                 #[cfg(target_arch = "x86_64")]
                 {
                     #[target_feature(enable = "avx")]
-                    fn avx(q: &QuantF, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, o: &mut [f32]) {
-                        q.panels_small(a, m, bias, jp0, jp1, o)
+                    fn avx(q: &QuantF, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, o: *mut f32, stride: usize, col0: usize) {
+                        q.panels_small_raw(a, m, bias, jp0, jp1, o, stride, col0)
                     }
                     #[target_feature(enable = "avx2,fma")]
-                    fn avx2(q: &QuantF, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, o: &mut [f32]) {
-                        q.panels_small(a, m, bias, jp0, jp1, o)
+                    fn avx2(q: &QuantF, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, o: *mut f32, stride: usize, col0: usize) {
+                        q.panels_small_raw(a, m, bias, jp0, jp1, o, stride, col0)
                     }
                     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
-                    fn avx512(q: &QuantF, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, o: &mut [f32]) {
-                        q.panels_small(a, m, bias, jp0, jp1, o)
+                    fn avx512(q: &QuantF, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, o: *mut f32, stride: usize, col0: usize) {
+                        q.panels_small_raw(a, m, bias, jp0, jp1, o, stride, col0)
                     }
                     #[allow(unsafe_code)]
-                    // SAFETY: the level was detected on this CPU (`x86`).
+                    // SAFETY: the level was detected on this CPU (`x86`); tasks write disjoint columns.
                     match x86() {
-                        X86::Avx512 => unsafe { avx512(self, a, m, bias, jp0, jp1, &mut o) },
-                        X86::Avx2 => unsafe { avx2(self, a, m, bias, jp0, jp1, &mut o) },
-                        X86::Avx => unsafe { avx(self, a, m, bias, jp0, jp1, &mut o) },
-                        X86::Sse2 => self.panels_small(a, m, bias, jp0, jp1, &mut o),
+                        X86::Avx512 => unsafe { avx512(self, a, m, bias, jp0, jp1, o.0, n, 0) },
+                        X86::Avx2 => unsafe { avx2(self, a, m, bias, jp0, jp1, o.0, n, 0) },
+                        X86::Avx => unsafe { avx(self, a, m, bias, jp0, jp1, o.0, n, 0) },
+                        X86::Sse2 => self.panels_small_raw(a, m, bias, jp0, jp1, o.0, n, 0),
                     }
                 }
                 #[cfg(not(target_arch = "x86_64"))]
-                self.panels_small(a, m, bias, jp0, jp1, &mut o);
-                o
-            });
-            for (grp, o) in cols.iter().enumerate() {
-                let j0 = grp * PG * NR;
-                let w = o.len() / m;
-                let c = w.min(n - j0);
-                for r in 0..m {
-                    out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
-                }
+                self.panels_small_raw(a, m, bias, jp0, jp1, o.0, n, 0);
+            };
+            if tasks > 1 && work >= crate::par::MIN_WORK && crate::par::threads() > 1 {
+                crate::par::run(tasks, &run);
+            } else {
+                (0..tasks).for_each(&run);
             }
             return out;
         }
-        blocked(&a[..m * self.k], self, bias, &mut out);
+        blocked(&a[..m * self.k], self, bias, &mut out, false);
         out
     }
 }
@@ -4115,11 +4410,11 @@ fn kernel_q8<const R: usize>(a: &[f32], k: usize, panel: &[i8], sc: &[f32; NR], 
 }
 
 impl QuantF {
-    /// Panels jp0..jp1 of m (<= 8) rows into o (m x (jp1 - jp0) * NR), weights widened in registers.
-    #[inline(always)]
-    fn panels_small(&self, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, o: &mut [f32]) {
+    /// Panels jp0..jp1 of m (<= 8) rows into columns `col0 + jp * NR` of the row-major matrix at `out` (stride
+    /// `stride`), weights widened in registers. Columns of different panel groups are disjoint.
+    #[allow(unsafe_code)]
+    fn panels_small_raw(&self, a: &[f32], m: usize, bias: Option<&[f32]>, jp0: usize, jp1: usize, out: *mut f32, stride: usize, col0: usize) {
         let (n, k) = (self.n, self.k);
-        let w = (jp1 - jp0) * NR;
         // few rows on x86-64: several panels at a time (four for one or two rows, two for three or four on AVX-512)
         #[cfg(target_arch = "x86_64")]
         let start = {
@@ -4130,23 +4425,22 @@ impl QuantF {
                 let zero = [0f32; 4 * NR];
                 while jp + pp <= jp1 && (jp + pp) * NR <= n {
                     let init = bias.map_or(&zero[..], |b| &b[jp * NR..(jp + pp) * NR]);
-                    let c0 = (jp - jp0) * NR;
-                    assert!(a.len() >= m * k && c0 + pp * NR + (m - 1) * w <= o.len() && self.q.len() >= (jp + pp) * k * NR && self.s.len() >= (jp + pp) * NR);
-                    #[allow(unsafe_code)]
+                    assert!(a.len() >= m * k && self.q.len() >= (jp + pp) * k * NR && self.s.len() >= (jp + pp) * NR);
                     // SAFETY: panels jp..jp + pp of q (k x NR each), their pp x NR scales and init values, m rows of k
-                    // in a, pp x NR columns of m rows of o (row stride w) from c0 (asserted); the level was detected on
-                    // this CPU.
+                    // in a; the caller guarantees the output columns/rows are in bounds and disjoint per task. The
+                    // level was detected on this CPU.
                     unsafe {
-                        let (q, sc, op) = (self.q.as_ptr().add(jp * k * NR), self.s.as_ptr().add(jp * NR), o.as_mut_ptr().add(c0));
+                        let op = out.add(col0 + jp * NR);
+                        let (q, sc) = (self.q.as_ptr().add(jp * k * NR), self.s.as_ptr().add(jp * NR));
                         match (lvl, m) {
-                            (X86::Avx512, 4) => x86::q8p_avx512::<4, 2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
-                            (X86::Avx512, 3) => x86::q8p_avx512::<3, 2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
-                            (X86::Avx512, 2) => x86::q8p_avx512::<2, 4>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
-                            (X86::Avx512, _) => x86::q8p_avx512::<1, 4>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
-                            (X86::Avx2, 2) => x86::q8p_avx2::<2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
-                            (X86::Avx2, _) => x86::q8p_avx2::<1>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
-                            (_, 2) => x86::q8p_avx::<2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
-                            _ => x86::q8p_avx::<1>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w),
+                            (X86::Avx512, 4) => x86::q8p_avx512::<4, 2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
+                            (X86::Avx512, 3) => x86::q8p_avx512::<3, 2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
+                            (X86::Avx512, 2) => x86::q8p_avx512::<2, 4>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
+                            (X86::Avx512, _) => x86::q8p_avx512::<1, 4>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
+                            (X86::Avx2, 2) => x86::q8p_avx2::<2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
+                            (X86::Avx2, _) => x86::q8p_avx2::<1>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
+                            (_, 2) => x86::q8p_avx::<2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
+                            _ => x86::q8p_avx::<1>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride),
                         }
                     }
                     jp += pp;
@@ -4177,8 +4471,13 @@ impl QuantF {
                     _ => kernel_q8::<1>(a, k, panel, sc, &init, (&mut tile[..1]).try_into().unwrap()),
                 }
                 for r in 0..rows {
-                    let o0 = (i + r) * w + (jp - jp0) * NR;
-                    o[o0..o0 + NR].copy_from_slice(&tile[r]);
+                    // SAFETY: in-bounds output columns guaranteed by caller; only `cols` valid values written.
+                    unsafe {
+                        let o = out.add((i + r) * stride + col0 + j0);
+                        for l in 0..cols {
+                            *o.add(l) = tile[r][l];
+                        }
+                    }
                 }
                 i += rows;
             }
@@ -4539,6 +4838,297 @@ mod x86 {
     use super::NR;
     use core::arch::x86_64::*;
 
+    #[inline(always)]
+    unsafe fn exp512(x: __m512) -> __m512 {
+        // SAFETY: register-only AVX-512.
+        unsafe {
+            let vlog2e = _mm512_set1_ps(1.442_695_04);
+            let vlo = _mm512_set1_ps(-126.0);
+            let vhi = _mm512_set1_ps(126.0);
+            let mut t = _mm512_mul_ps(x, vlog2e);
+            t = _mm512_min_ps(_mm512_max_ps(t, vlo), vhi);
+            let fl = _mm512_roundscale_ps::<9>(t);
+            let f = _mm512_sub_ps(t, fl);
+            let mut p = _mm512_set1_ps(0.001_333_355);
+            for c in [0.009_618_129f32, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0] {
+                p = _mm512_add_ps(_mm512_mul_ps(f, p), _mm512_set1_ps(c));
+            }
+            let ii = _mm512_cvttps_epi32(fl);
+            let ex = _mm512_slli_epi32(_mm512_add_epi32(ii, _mm512_set1_epi32(127)), 23);
+            _mm512_mul_ps(_mm512_castsi512_ps(ex), p)
+        }
+    }
+    #[inline(always)]
+    unsafe fn sigmoid512(x: __m512) -> __m512 {
+        // SAFETY: register-only.
+        unsafe { _mm512_div_ps(_mm512_set1_ps(1.0), _mm512_add_ps(_mm512_set1_ps(1.0), exp512(_mm512_sub_ps(_mm512_setzero_ps(), x)))) }
+    }
+    #[inline(always)]
+    unsafe fn tanh512(x: __m512) -> __m512 {
+        // SAFETY: register-only.
+        unsafe {
+            let e = exp512(_mm512_mul_ps(_mm512_set1_ps(2.0), x));
+            _mm512_sub_ps(_mm512_set1_ps(1.0), _mm512_div_ps(_mm512_set1_ps(2.0), _mm512_add_ps(e, _mm512_set1_ps(1.0))))
+        }
+    }
+
+    /// LSTM update on AVX-512.
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")]
+    pub unsafe fn lstm_update_avx512(h: &mut [f32], c: &mut [f32], row: &[f32], gh: &[f32], hsz: usize) {
+        // SAFETY: caller provides 4*hsz row/gh and hsz h/c; AVX-512 enabled.
+        unsafe {
+            let mut j = 0;
+            while j + 16 <= hsz {
+                let gi = _mm512_add_ps(_mm512_loadu_ps(row.as_ptr().add(j)), _mm512_loadu_ps(gh.as_ptr().add(j)));
+                let gf = _mm512_add_ps(_mm512_loadu_ps(row.as_ptr().add(hsz + j)), _mm512_loadu_ps(gh.as_ptr().add(hsz + j)));
+                let gg = _mm512_add_ps(_mm512_loadu_ps(row.as_ptr().add(2 * hsz + j)), _mm512_loadu_ps(gh.as_ptr().add(2 * hsz + j)));
+                let go = _mm512_add_ps(_mm512_loadu_ps(row.as_ptr().add(3 * hsz + j)), _mm512_loadu_ps(gh.as_ptr().add(3 * hsz + j)));
+                let (ii, ff, ggv, oo) = (sigmoid512(gi), sigmoid512(gf), tanh512(gg), sigmoid512(go));
+                let cv = _mm512_loadu_ps(c.as_ptr().add(j));
+                let nc = _mm512_add_ps(_mm512_mul_ps(ff, cv), _mm512_mul_ps(ii, ggv));
+                let nh = _mm512_mul_ps(oo, tanh512(nc));
+                _mm512_storeu_ps(c.as_mut_ptr().add(j), nc);
+                _mm512_storeu_ps(h.as_mut_ptr().add(j), nh);
+                j += 16;
+            }
+            for j in j..hsz {
+                let g = |k: usize| row[k * hsz + j] + gh[k * hsz + j];
+                let (ii, ff, gg, oo) = (super::sigmoid(g(0)), super::sigmoid(g(1)), super::tanh(g(2)), super::sigmoid(g(3)));
+                c[j] = ff * c[j] + ii * gg;
+                h[j] = oo * super::tanh(c[j]);
+            }
+        }
+    }
+
+    /// `log_sum_exp`: exp with the kernels::exp polynomial in 16-wide AVX-512, summed left to right.
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")]
+    pub unsafe fn log_sum_exp_avx512(v: &[f32], m: f32) -> f32 {
+        // SAFETY: AVX-512 enabled by the caller; v is a valid slice.
+        unsafe {
+            let vlog2e = _mm512_set1_ps(1.442_695_04);
+            let vlo = _mm512_set1_ps(-126.0);
+            let vhi = _mm512_set1_ps(126.0);
+            let vm = _mm512_set1_ps(m);
+            let c0 = _mm512_set1_ps(0.001_333_355);
+            let c1 = _mm512_set1_ps(0.009_618_129);
+            let c2 = _mm512_set1_ps(0.055_504_11);
+            let c3 = _mm512_set1_ps(0.240_226_5);
+            let c4 = _mm512_set1_ps(0.693_147_2);
+            let c5 = _mm512_set1_ps(1.0);
+            let c127 = _mm512_set1_epi32(127);
+            let exp_part = |x: __m512| {
+                let mut t = _mm512_mul_ps(_mm512_sub_ps(x, vm), vlog2e);
+                t = _mm512_min_ps(_mm512_max_ps(t, vlo), vhi);
+                let fl = _mm512_roundscale_ps::<9>(t);
+                let f = _mm512_sub_ps(t, fl);
+                let mut p = _mm512_add_ps(_mm512_mul_ps(f, c0), c1);
+                p = _mm512_add_ps(_mm512_mul_ps(f, p), c2);
+                p = _mm512_add_ps(_mm512_mul_ps(f, p), c3);
+                p = _mm512_add_ps(_mm512_mul_ps(f, p), c4);
+                p = _mm512_add_ps(_mm512_mul_ps(f, p), c5);
+                let ii = _mm512_cvttps_epi32(fl);
+                let ex = _mm512_slli_epi32(_mm512_add_epi32(ii, c127), 23);
+                _mm512_mul_ps(_mm512_castsi512_ps(ex), p)
+            };
+            let mut vs = [_mm512_setzero_ps(); 4];
+            let mut sum = 0f32;
+            let n = v.len();
+            let vp = v.as_ptr();
+            let mut i = 0;
+            while i + 64 <= n {
+                let r0 = exp_part(_mm512_loadu_ps(vp.add(i)));
+                let r1 = exp_part(_mm512_loadu_ps(vp.add(i + 16)));
+                let r2 = exp_part(_mm512_loadu_ps(vp.add(i + 32)));
+                let r3 = exp_part(_mm512_loadu_ps(vp.add(i + 48)));
+                vs[0] = _mm512_add_ps(vs[0], r0);
+                vs[1] = _mm512_add_ps(vs[1], r1);
+                vs[2] = _mm512_add_ps(vs[2], r2);
+                vs[3] = _mm512_add_ps(vs[3], r3);
+                i += 64;
+            }
+            while i + 16 <= n {
+                vs[0] = _mm512_add_ps(vs[0], exp_part(_mm512_loadu_ps(vp.add(i))));
+                i += 16;
+            }
+            let vsum = _mm512_add_ps(_mm512_add_ps(vs[0], vs[1]), _mm512_add_ps(vs[2], vs[3]));
+            let mut tmp = [0f32; 16];
+            _mm512_storeu_ps(tmp.as_mut_ptr(), vsum);
+            for k in 0..16 {
+                sum += tmp[k];
+            }
+            while i < n {
+                sum += super::exp(v[i] - m);
+                i += 1;
+            }
+            m + sum.ln()
+        }
+    }
+
+    /// Top-k values and indices of `v` (k <= out.len()), highest value first, ties by lowest index.
+    /// Modifies `v` temporarily and restores it.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+    #[allow(unsafe_code)]
+    pub unsafe fn top_k_avx512(v: &mut [f32], k: usize, out: &mut [(f32, u32)]) -> usize {
+        // SAFETY: AVX-512 enabled by caller; all accesses are inside v and out (checked).
+        unsafe {
+            let n = v.len();
+            let kk = k.min(n).min(out.len()).min(16);
+            let ptr = v.as_mut_ptr();
+            let mut chosen: [(u32, f32); 16] = [(0, 0.0); 16];
+            let lane0 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            let step64 = _mm512_set1_epi32(64);
+            let ninf = _mm512_set1_ps(f32::NEG_INFINITY);
+            for t in 0..kk {
+                let mut mv = [ninf; 4];
+                let mut mi = [_mm512_setzero_si512(); 4];
+                let mut cur = [lane0, _mm512_add_epi32(lane0, _mm512_set1_epi32(16)), _mm512_add_epi32(lane0, _mm512_set1_epi32(32)), _mm512_add_epi32(lane0, _mm512_set1_epi32(48))];
+                let mut i = 0;
+                while i + 64 <= n {
+                    for s in 0..4 {
+                        let x = _mm512_loadu_ps(ptr.add(i + 16 * s));
+                        let msk = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, mv[s]);
+                        mv[s] = _mm512_mask_mov_ps(mv[s], msk, x);
+                        mi[s] = _mm512_mask_mov_epi32(mi[s], msk, cur[s]);
+                        cur[s] = _mm512_add_epi32(cur[s], step64);
+                    }
+                    i += 64;
+                }
+                let mut best = f32::NEG_INFINITY;
+                let mut besti = usize::MAX;
+                let mut vals = [0f32; 16];
+                let mut idxs = [0i32; 16];
+                for s in 0..4 {
+                    _mm512_storeu_ps(vals.as_mut_ptr(), mv[s]);
+                    _mm512_storeu_si512(idxs.as_mut_ptr() as *mut _, mi[s]);
+                    for lane in 0..16 {
+                        let val = vals[lane];
+                        let idx = idxs[lane] as usize;
+                        if idx < n && (val > best || (val == best && idx < besti)) {
+                            best = val;
+                            besti = idx;
+                        }
+                    }
+                }
+                // remaining full chunks, then the scalar tail
+                let mut mvr = ninf;
+                let mut mir = _mm512_setzero_si512();
+                while i + 16 <= n {
+                    let x = _mm512_loadu_ps(ptr.add(i));
+                    let cv = _mm512_add_epi32(lane0, _mm512_set1_epi32(i as i32));
+                    let msk = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, mvr);
+                    mvr = _mm512_mask_mov_ps(mvr, msk, x);
+                    mir = _mm512_mask_mov_epi32(mir, msk, cv);
+                    i += 16;
+                }
+                if i > 0 {
+                    _mm512_storeu_ps(vals.as_mut_ptr(), mvr);
+                    _mm512_storeu_si512(idxs.as_mut_ptr() as *mut _, mir);
+                    for lane in 0..16 {
+                        let val = vals[lane];
+                        let idx = idxs[lane] as usize;
+                        if idx < n && (val > best || (val == best && idx < besti)) {
+                            best = val;
+                            besti = idx;
+                        }
+                    }
+                }
+                while i < n {
+                    let val = *ptr.add(i);
+                    if val > best {
+                        best = val;
+                        besti = i;
+                    }
+                    i += 1;
+                }
+                if besti == usize::MAX {
+                    break;
+                }
+                chosen[t] = (besti as u32, best);
+                *ptr.add(besti) = f32::NEG_INFINITY;
+            }
+            let mut cnt = 0;
+            for t in 0..kk {
+                if chosen[t].0 as usize >= n {
+                    break;
+                }
+                out[t] = (chosen[t].1, chosen[t].0);
+                *ptr.add(chosen[t].0 as usize) = chosen[t].1;
+                cnt += 1;
+            }
+            cnt
+        }
+    }
+
+    /// m = 1 f32 `gemm` over packed panels on AVX-512: several panels at once, same per-output op order (add(mul)).
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+    #[allow(unsafe_code)]
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
+    pub unsafe fn matvec_avx512(a: &[f32], k: usize, panels: &[f32], bias: Option<&[f32]>, n: usize, out: &mut [f32]) {
+        // SAFETY: caller's bounds checked inside range.
+        unsafe {
+            assert!(out.len() >= n);
+            matvec_avx512_range::<false>(a, k, panels, bias, n, 0, n / NR, out.as_mut_ptr());
+        }
+    }
+
+    /// Panels jp0..jp1 of the m = 1 f32 product into out columns jp * 16.. (raw out of n values).
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+    #[allow(unsafe_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matvec_avx512_range<const FMA: bool>(a: &[f32], k: usize, panels: &[f32], bias: Option<&[f32]>, n: usize, jp0: usize, jp1: usize, op: *mut f32) {
+        // SAFETY: panels holds ceil(n / 16) x k x 16 values; n multiple of 16; a k; op n values; jp1 <= n / 16.
+        unsafe {
+            let np = n / NR;
+            assert!(n % NR == 0 && a.len() >= k && panels.len() >= np * k * NR && jp1 <= np && jp0 <= jp1);
+            let ap = a.as_ptr();
+            let pp = panels.as_ptr();
+            let bp: *const f32 = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let load0 = |jp: usize| {
+                if bp.is_null() { _mm512_setzero_ps() } else { _mm512_loadu_ps(bp.add(jp * NR)) }
+            };
+            let mut jp = jp0;
+            while jp + 8 <= jp1 {
+                let mut acc: [__m512; 8] = core::array::from_fn(|t| load0(jp + t));
+                for p in 0..k {
+                    let av = _mm512_set1_ps(*ap.add(p));
+                    for t in 0..8 {
+                        let b = _mm512_loadu_ps(pp.add((jp + t) * k * NR + p * NR));
+                        acc[t] = if FMA { _mm512_fmadd_ps(av, b, acc[t]) } else { _mm512_add_ps(acc[t], _mm512_mul_ps(av, b)) };
+                    }
+                }
+                for t in 0..8 {
+                    _mm512_storeu_ps(op.add((jp + t) * NR), acc[t]);
+                }
+                jp += 8;
+            }
+            while jp + 4 <= jp1 {
+                let mut acc: [__m512; 4] = core::array::from_fn(|t| load0(jp + t));
+                for p in 0..k {
+                    let av = _mm512_set1_ps(*ap.add(p));
+                    for t in 0..4 {
+                        let b = _mm512_loadu_ps(pp.add((jp + t) * k * NR + p * NR));
+                        acc[t] = if FMA { _mm512_fmadd_ps(av, b, acc[t]) } else { _mm512_add_ps(acc[t], _mm512_mul_ps(av, b)) };
+                    }
+                }
+                for t in 0..4 {
+                    _mm512_storeu_ps(op.add((jp + t) * NR), acc[t]);
+                }
+                jp += 4;
+            }
+            while jp < jp1 {
+                let mut acc = load0(jp);
+                for p in 0..k {
+                    let av = _mm512_set1_ps(*ap.add(p));
+                    let b = _mm512_loadu_ps(pp.add(jp * k * NR + p * NR));
+                    acc = if FMA { _mm512_fmadd_ps(av, b, acc) } else { _mm512_add_ps(acc, _mm512_mul_ps(av, b)) };
+                }
+                _mm512_storeu_ps(op.add(jp * NR), acc);
+                jp += 1;
+            }
+        }
+    }
+
     /// `kernel` on AVX: R rows x 16 columns in 2R ymm accumulators; product, then sum (not fused): the same bits.
     #[inline(always)]
     unsafe fn kernel_avx<const R: usize>(a: *const f32, k: usize, panel: *const f32, init: &[f32; NR], out: &mut [[f32; NR]]) {
@@ -4580,6 +5170,24 @@ mod x86 {
         }
     }
 
+    /// `kernel_avx512` with fused multiply-add.
+    #[inline(always)]
+    unsafe fn kernel_avx512_fma<const R: usize>(a: *const f32, k: usize, panel: *const f32, init: &[f32; NR], out: &mut [[f32; NR]]) {
+        // SAFETY: as `kernel_avx`.
+        unsafe {
+            let mut acc = [_mm512_loadu_ps(init.as_ptr()); R];
+            for p in 0..k {
+                let b = _mm512_loadu_ps(panel.add(p * NR));
+                for r in 0..R {
+                    acc[r] = _mm512_fmadd_ps(_mm512_set1_ps(*a.add(r * k + p)), b, acc[r]);
+                }
+            }
+            for r in 0..R {
+                _mm512_storeu_ps(out[r].as_mut_ptr(), acc[r]);
+            }
+        }
+    }
+
     /// `super::rows` with MR rows per call (fewer for the last ones).
     macro_rules! rows {
         ($name:ident, $feat:literal, $kernel:ident, $mr:literal, $($r:literal)*) => {
@@ -4608,6 +5216,7 @@ mod x86 {
     }
     rows!(rows_avx, "avx", kernel_avx, 6, 1 2 3 4 5 6);
     rows!(rows_avx512, "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma", kernel_avx512, 12, 1 2 3 4 5 6 7 8 9 10 11 12);
+    rows!(rows_avx512_fma, "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma", kernel_avx512_fma, 12, 1 2 3 4 5 6 7 8 9 10 11 12);
 
     /// One 64-byte block of an integer panel (8 outputs x 8 bytes, in pairs [output 2p | output 2p + 1]) transposed:
     /// vector j holds byte 2j of outputs 0..8 (low half), byte 2j + 1 (high half).
@@ -5343,7 +5952,7 @@ mod x86 {
                 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma")]
                 #[allow(clippy::too_many_arguments)]
                 fn d512(q: &super::Quant, act: &super::ActX, init: &[f32], jp0: usize, jp1: usize, cols: usize, o: *mut f32, stride: usize, m: usize, ng: usize, pb: usize) {
-                    const MR: usize = 6;
+                    const MR: usize = 8;
                     let mut jp = jp0;
                     while jp < jp1 {
                         let c0 = (jp - jp0) * 8;
@@ -5407,6 +6016,66 @@ mod x86 {
                 }
             }
         }
+    }
+}
+
+/// Row-major exports for the CUDA backend (dequantized f32 weights or integer weights + scales).
+impl Packed {
+    pub(crate) fn export_rowmajor(&self) -> Vec<f32> {
+        let mut out = vec![0f32; self.n * self.k];
+        for j in 0..self.n {
+            let (panel, l) = (j / NR, j % NR);
+            for p in 0..self.k {
+                out[j * self.k + p] = self.data[(panel * self.k + p) * NR + l];
+            }
+        }
+        out
+    }
+}
+
+impl Quant {
+    pub(crate) fn group(&self) -> usize {
+        self.group
+    }
+
+    /// Row-major codes (int4: code * 16 in -128..=112 as in the CPU kernels) and per-(row, group) scales
+    /// (for int4: scale / 16, matching `Quant::at`).
+    pub(crate) fn export_cuda(&self) -> (Vec<i8>, Vec<f32>) {
+        let ng = self.k / self.group;
+        let mut w = vec![0i8; self.n * self.k];
+        let mut s = vec![0f32; self.n * ng];
+        for j in 0..self.n {
+            for kk in 0..self.k {
+                let (v, sc) = self.at(j, kk);
+                w[j * self.k + kk] = v;
+                s[j * ng + kk / self.group] = sc;
+            }
+        }
+        (w, s)
+    }
+}
+
+impl QuantF {
+    pub(crate) fn export_rowmajor(&self) -> Vec<f32> {
+        if let Some(w) = &self.wide {
+            let mut out = vec![0f32; w.n * w.k];
+            for j in 0..w.n {
+                for p in 0..w.k {
+                    let (v, sc) = w.at(j, p);
+                    out[j * w.k + p] = v as f32 * sc;
+                }
+            }
+            return out;
+        }
+        let mut out = vec![0f32; self.n * self.k];
+        for j in 0..self.n {
+            let (panel, l) = (j / NR, j % NR);
+            let sc = self.s[panel * NR + l];
+            for p in 0..self.k {
+                out[j * self.k + p] = self.q[(panel * self.k + p) * NR + l] as f32 * sc;
+            }
+        }
+        out
     }
 }
 
@@ -5815,7 +6484,7 @@ mod tests {
             let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
             let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
             let mut want = vec![0f32; m * n];
-            blocked(&a, &q, Some(&bias), &mut want);
+            blocked(&a, &q, Some(&bias), &mut want, false);
             let np = n.div_ceil(8);
             let mut init = vec![0f32; np.div_ceil(2) * 16];
             init[..n].copy_from_slice(&bias);
@@ -5918,3 +6587,4 @@ mod tests {
         }
     }
 }
+

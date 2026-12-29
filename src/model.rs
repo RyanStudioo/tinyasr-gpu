@@ -489,9 +489,9 @@ fn swoosh(x: &mut [f32], shift: f32, c: f32) {
 }
 
 /// BiasNorm: x * exp(log_scale) / rms(x - bias), per row.
-struct BiasNorm {
-    bias: Vec<f32>,
-    scale: f32,
+pub(crate) struct BiasNorm {
+    pub(crate) bias: Vec<f32>,
+    pub(crate) scale: f32,
 }
 
 impl BiasNorm {
@@ -536,7 +536,7 @@ fn add(x: &mut [f32], y: &[f32]) {
 }
 
 /// Compact relative positional encoding (CompactRelPositionalEncoding) of relative position v.
-fn rel_pe(v: f32, dim: usize, out: &mut [f32]) {
+pub(crate) fn rel_pe(v: f32, dim: usize, out: &mut [f32]) {
     let cl = (dim as f32).sqrt();
     let xc = cl * v.signum() * ((v.abs() + cl).ln() - cl.ln());
     let ls = dim as f32 / (2.0 * core::f32::consts::PI);
@@ -549,9 +549,9 @@ fn rel_pe(v: f32, dim: usize, out: &mut [f32]) {
     out[dim - 1] = 1.0;
 }
 
-struct FeedForward {
-    inp: Linear,
-    out: Linear,
+pub(crate) struct FeedForward {
+    pub(crate) inp: Linear,
+    pub(crate) out: Linear,
 }
 
 impl FeedForward {
@@ -582,12 +582,12 @@ fn cat_cache(cache: Option<&mut Vec<f32>>, new: Vec<f32>) -> Vec<f32> {
     }
 }
 
-struct AttnWeights {
-    in_proj: Linear,
-    pos: Linear,
-    heads: usize,
-    qd: usize,
-    pd: usize,
+pub(crate) struct AttnWeights {
+    pub(crate) in_proj: Linear,
+    pub(crate) pos: Linear,
+    pub(crate) heads: usize,
+    pub(crate) qd: usize,
+    pub(crate) pd: usize,
 }
 
 impl AttnWeights {
@@ -723,10 +723,10 @@ fn weighted(wts: &[f32], heads: usize, t: usize, tk: usize, v: &[f32], d: usize)
     out
 }
 
-struct SelfAttn {
-    inp: Linear,
-    out: Linear,
-    heads: usize,
+pub(crate) struct SelfAttn {
+    pub(crate) inp: Linear,
+    pub(crate) out: Linear,
+    pub(crate) heads: usize,
 }
 
 impl SelfAttn {
@@ -742,10 +742,10 @@ impl SelfAttn {
     }
 }
 
-struct NonlinAttn {
-    inp: Linear,
-    out: Linear,
-    hid: usize,
+pub(crate) struct NonlinAttn {
+    pub(crate) inp: Linear,
+    pub(crate) out: Linear,
+    pub(crate) hid: usize,
 }
 
 impl NonlinAttn {
@@ -780,17 +780,17 @@ impl NonlinAttn {
     }
 }
 
-struct Conv {
-    inp: Linear,
+pub(crate) struct Conv {
+    pub(crate) inp: Linear,
     // weights tap-major (tap x dim), so the inner loops run over contiguous channels
-    causal_w: Vec<f32>, // half x dim
-    causal_b: Vec<f32>,
-    chunk_w: Vec<f32>, // kernel x dim
-    chunk_b: Vec<f32>,
-    scale: Vec<f32>, // 2 x kernel x dim
-    out: Linear,
-    dim: usize,
-    kernel: usize,
+    pub(crate) causal_w: Vec<f32>, // half x dim
+    pub(crate) causal_b: Vec<f32>,
+    pub(crate) chunk_w: Vec<f32>, // kernel x dim
+    pub(crate) chunk_b: Vec<f32>,
+    pub(crate) scale: Vec<f32>, // 2 x kernel x dim
+    pub(crate) out: Linear,
+    pub(crate) dim: usize,
+    pub(crate) kernel: usize,
 }
 
 impl Conv {
@@ -880,19 +880,19 @@ pub struct LayerState {
     conv2: Vec<f32>,
 }
 
-struct Layer {
-    attn: AttnWeights,
-    ff1: FeedForward,
-    ff2: FeedForward,
-    ff3: FeedForward,
-    nonlin: NonlinAttn,
-    sa1: SelfAttn,
-    sa2: SelfAttn,
-    conv1: Conv,
-    conv2: Conv,
-    norm: BiasNorm,
-    bypass: Vec<f32>,
-    bypass_mid: Vec<f32>,
+pub(crate) struct Layer {
+    pub(crate) attn: AttnWeights,
+    pub(crate) ff1: FeedForward,
+    pub(crate) ff2: FeedForward,
+    pub(crate) ff3: FeedForward,
+    pub(crate) nonlin: NonlinAttn,
+    pub(crate) sa1: SelfAttn,
+    pub(crate) sa2: SelfAttn,
+    pub(crate) conv1: Conv,
+    pub(crate) conv2: Conv,
+    pub(crate) norm: BiasNorm,
+    pub(crate) bypass: Vec<f32>,
+    pub(crate) bypass_mid: Vec<f32>,
 }
 
 impl Layer {
@@ -929,12 +929,12 @@ impl Layer {
     }
 }
 
-struct Stack {
-    layers: Vec<Layer>,
-    dim: usize,
-    ds: usize,
-    down: Vec<f32>, // softmax of the downsample bias
-    combine: Vec<f32>,
+pub(crate) struct Stack {
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) dim: usize,
+    pub(crate) ds: usize,
+    pub(crate) down: Vec<f32>, // softmax of the downsample bias
+    pub(crate) combine: Vec<f32>,
 }
 
 fn softmax(b: &[f32]) -> Vec<f32> {
@@ -1002,16 +1002,16 @@ fn run(layers: &[Layer], x: &mut Vec<f32>, t: usize, st: Option<&mut [LayerState
 // ---------------------------------------------------------------------------------------------- front end
 
 /// Conv2dSubsampling + ConvNeXt, channels-last images (t x f x c).
-struct Embed {
-    c0: Linear, // 1 -> 8, 3x3 (im2col)
-    c1: Linear, // 8 -> 32, 3x3 stride 2
-    c2: Linear, // 32 -> 128, 3x3 stride (1, 2)
-    dw_w: Vec<f32>, // 7 x 7 x 128 (tap-major)
-    dw_b: Vec<f32>,
-    pw1: Linear,
-    pw2: Linear,
-    out: Linear, // input order (f, c) (permuted at load from PyTorch's (c, f))
-    norm: BiasNorm,
+pub(crate) struct Embed {
+    pub(crate) c0: Linear, // 1 -> 8, 3x3 (im2col)
+    pub(crate) c1: Linear, // 8 -> 32, 3x3 stride 2
+    pub(crate) c2: Linear, // 32 -> 128, 3x3 stride (1, 2)
+    pub(crate) dw_w: Vec<f32>, // 7 x 7 x 128 (tap-major)
+    pub(crate) dw_b: Vec<f32>,
+    pub(crate) pw1: Linear,
+    pub(crate) pw2: Linear,
+    pub(crate) out: Linear, // input order (f, c) (permuted at load from PyTorch's (c, f))
+    pub(crate) norm: BiasNorm,
 }
 
 const FW: usize = 19; // frequency width after the convolutions
@@ -1276,6 +1276,8 @@ impl Emb {
 struct IhCache {
     ids: Vec<u32>,
     rows: Vec<Vec<f32>>,
+    rows_scratch: Vec<f32>,
+    ys_scratch: Vec<f32>,
 }
 
 impl IhCache {
@@ -1322,13 +1324,19 @@ struct DecConv2 {
     gate: f32,
 }
 
+/// Result of starting a full-context encode: finished immediately (CPU path / too short) or pending on the GPU.
+pub(crate) enum EncodeStart {
+    Ready(Option<(Vec<f32>, usize)>),
+    Pending,
+}
+
 pub struct Model {
     head: Option<Head>,
-    embed: Option<Embed>,
-    stacks: Vec<Stack>,
-    out_down: Vec<f32>,
+    pub(crate) embed: Option<Embed>,
+    pub(crate) stacks: Vec<Stack>,
+    pub(crate) out_down: Vec<f32>,
     zap: Option<crate::zapformer::ZapEncoder>,
-    lang_vec: Vec<Vec<f32>>,
+    pub(crate) lang_vec: Vec<Vec<f32>>,
     /// tinyasr 4: per-language vector added to the decoder output (empty in older files), so the language code
     /// reaches the joiner at every step and not only the encoder input
     lang_dec: Vec<Vec<f32>>,
@@ -1340,7 +1348,9 @@ pub struct Model {
     joiner: Joiner,
     lstm: Option<Lstm>,
     dur: Option<Linear>, // TDT duration head (durations 0..n-1) on the joiner hidden; None = RNN-T
-    pos_dim: usize,
+    pub(crate) pos_dim: usize,
+    #[cfg(all(feature = "std", feature = "cuda"))]
+    pub(crate) gpu: Option<crate::cuda::GpuEncoder>,
     pub left: usize,
     pub chunk: usize,
     pub pieces: Vec<String>,
@@ -1765,7 +1775,7 @@ impl Model {
         };
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
         let (vad_on, vad_off) = vad_thresholds(&w.text)?;
-        Ok(Model {
+        let mut model = Model {
             head,
             embed,
             stacks,
@@ -1788,7 +1798,14 @@ impl Model {
             langs,
             vad_on,
             vad_off,
-        })
+            #[cfg(all(feature = "std", feature = "cuda"))]
+            gpu: None,
+        };
+        #[cfg(all(feature = "std", feature = "cuda"))]
+        {
+            model.gpu = crate::cuda::GpuEncoder::new(&model);
+        }
+        Ok(model)
     }
 
     /// Stacks + output combination: x (t x dim0) at 50 Hz -> (ceil(t / 2) x 512) at 25 Hz.
@@ -1841,6 +1858,21 @@ impl Model {
 
     /// Full-context encoder output (frames at 25 Hz x 512) for fbank features (t x 80).
     pub fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
+        #[cfg(all(feature = "std", feature = "cuda"))]
+        if let Some(gpu) = &self.gpu {
+            #[cfg(feature = "std")]
+            let _p = crate::prof::Timer::start(0);
+            if let Some(r) = gpu.encode(self, feats, t, lang) {
+                return r;
+            }
+        }
+        #[cfg(feature = "std")]
+        let _p = crate::prof::Timer::start(1);
+        self.encode_full_cpu(feats, t, lang)
+    }
+
+    /// CPU reference implementation of `encode_full`.
+    pub(crate) fn encode_full_cpu(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
         if let Some(z) = &self.zap {
             return z.encode(feats, t, &self.lang_vec[lang], 0, 0);
         }
@@ -1880,12 +1912,19 @@ impl Model {
             return;
         }
         let d = self.dec_dim;
+        let mut scratch_ys = false;
         let mut ys: Vec<f32> = if let Some(c2) = &self.dec_conv2 {
             // Batch c2.lin_in and c2.lin_out across all `n` hypotheses instead of running m=1 per hypothesis.
             let mut dws = vec![0.0f32; n * d];
             let mut last_h1s = vec![0.0f32; n * d];
             for (b, (dec, &id)) in decs.iter_mut().zip(ids).enumerate() {
-                dec.ctx.push(id);
+                if dec.ctx.len() == self.context {
+                    dec.ctx.copy_within(1.., 0);
+                    let last = dec.ctx.len() - 1;
+                    dec.ctx[last] = id;
+                } else {
+                    dec.ctx.push(id);
+                }
                 self.decoder_conv2_pre(&dec.ctx, c2, &mut dws[b * d..(b + 1) * d], &mut last_h1s[b * d..(b + 1) * d]);
             }
             let vg = c2.lin_in.apply(&dws, n);
@@ -1906,11 +1945,45 @@ impl Model {
             }
             last_h1s
         } else {
-            let mut ys = Vec::with_capacity(n * d);
-            for (dec, &id) in decs.iter_mut().zip(ids) {
-                dec.ctx.push(id);
-                ys.extend(self.decoder_y(&dec.ctx));
+            let c = self.context;
+            let mut rows = core::mem::take(&mut ihc.rows_scratch);
+            if rows.len() < c * d {
+                rows.resize(c * d, 0.0);
             }
+            let mut ys = core::mem::take(&mut ihc.ys_scratch);
+            ys.clear();
+            ys.reserve(n * d);
+            for (dec, &id) in decs.iter_mut().zip(ids) {
+                if dec.ctx.len() == c {
+                    dec.ctx.copy_within(1.., 0);
+                    dec.ctx[c - 1] = id;
+                } else {
+                    dec.ctx.push(id);
+                }
+                let ctx = &dec.ctx[dec.ctx.len() - c..];
+                for (idx, &tok) in ctx.iter().enumerate() {
+                    self.dec_emb.row_into(tok, &mut rows[idx * d..(idx + 1) * d]);
+                }
+                let at = ys.len();
+                ys.resize(at + d, 0.0);
+                let y = &mut ys[at..at + d];
+                if d % 4 == 0 {
+                    crate::kernels::dec_conv_g4(&self.dec_conv, &rows[..c * d], d, c, y);
+                } else {
+                    for o in 0..d {
+                        let g = o / 4;
+                        let mut acc = 0.0;
+                        for i in 0..4 {
+                            for k in 0..c {
+                                acc += self.dec_conv[(o * 4 + i) * c + k] * rows[k * d + g * 4 + i];
+                            }
+                        }
+                        y[o] = acc.max(0.0);
+                    }
+                }
+            }
+            ihc.rows_scratch = rows;
+            scratch_ys = true;
             ys
         };
         if let Some(l) = &self.lstm {
@@ -1972,7 +2045,13 @@ impl Model {
         let o = self.joiner.dec.apply(&ys, n);
         let jd = o.len() / n;
         for (b, dec) in decs.iter_mut().enumerate() {
-            dec.out = o[b * jd..(b + 1) * jd].to_vec();
+            if dec.out.len() != jd {
+                dec.out.resize(jd, 0.0);
+            }
+            dec.out.copy_from_slice(&o[b * jd..(b + 1) * jd]);
+        }
+        if scratch_ys {
+            ihc.ys_scratch = ys;
         }
     }
 
@@ -1991,7 +2070,13 @@ impl Model {
 
     /// Emit `id`: extend the history, advance the LSTM, recompute the decoder output.
     fn advance(&self, dec: &mut Decoding, id: u32) {
-        dec.ctx.push(id);
+        let c = self.context;
+        if dec.ctx.len() == c {
+            dec.ctx.copy_within(1.., 0);
+            dec.ctx[c - 1] = id;
+        } else {
+            dec.ctx.push(id);
+        }
         if let Some(l) = &self.lstm {
             l.step(&self.dec_emb.row(id), &mut dec.h, &mut dec.c);
         }
@@ -2100,23 +2185,62 @@ impl Model {
         let ep = self.joiner.enc.apply(enc, t);
         let jd = self.joiner.enc.n();
         let (out, ids) = &self.joiner.out[lang];
+        let vn = out.n();
         let mut toks = Vec::new();
-        let mut h = vec![0.0; jd];
-        for i in 0..t {
-            // up to max_symbols() tokens per 40 ms frame (fast speech needs more than one)
-            for _ in 0..max_symbols() {
-                let e = &ep[i * jd..(i + 1) * jd];
-                crate::kernels::vector(#[inline(always)] || h.iter_mut().zip(e).zip(&dec.out).for_each(|((v, e), o)| *v = tanh(e + o)));
-                let logit = out.apply(&h, 1);
-                let (best, &m) = logit.iter().enumerate().fold((0, &f32::MIN), |a, b| if b.1 > a.1 { b } else { a });
-                let id = ids[best];
-                if id == 0 {
-                    break;
+        // Speculative batch: while the decoder output is unchanged (blanks), the next frames' joiner logits
+        // depend only on the encoder frames, so a run of frames is multiplied in one call (same per-row math).
+        let batch = 8usize;
+        let mut hrows: Vec<f32> = Vec::new();
+        let mut cache: Vec<f32> = Vec::new();
+        let (mut cache_start, mut cache_rows) = (0usize, 0usize);
+        let maxsym = max_symbols();
+        let mut i = 0usize;
+        let mut rounds = 0usize;
+        while i < t {
+            if cache_rows == 0 || i < cache_start || i >= cache_start + cache_rows {
+                if !cache.is_empty() {
+                    crate::pool::give(core::mem::take(&mut cache));
                 }
-                let lse = crate::kernels::log_sum_exp(&logit, m);
-                toks.push(Token { id, frame: frame0 + i as u32, logp: m - lse });
-                self.advance(dec, id);
+                let b = batch.min(t - i);
+                hrows.resize(b * jd, 0.0);
+                for f in 0..b {
+                    let e = &ep[(i + f) * jd..(i + f + 1) * jd];
+                    let hr = &mut hrows[f * jd..(f + 1) * jd];
+                    crate::kernels::vector(#[inline(always)] || hr.iter_mut().zip(e).zip(&dec.out).for_each(|((v, e), o)| *v = tanh(e + o)));
+                }
+                #[cfg(feature = "std")]
+                let _pt = crate::prof::Timer::start(10);
+                cache = out.apply(&hrows[..b * jd], b);
+                #[cfg(feature = "std")]
+                drop(_pt);
+                cache_start = i;
+                cache_rows = b;
             }
+            let row = (i - cache_start) * vn;
+            let logit = &mut cache[row..row + vn];
+            let mut top = [(f32::MIN, 0u32); 1];
+            crate::kernels::top_k(logit, 1, &mut top);
+            let (m, best) = (top[0].0, top[0].1 as usize);
+            let id = ids[best];
+            if id == 0 {
+                i += 1;
+                rounds = 0;
+                continue;
+            }
+            let lse = crate::kernels::log_sum_exp(logit, m);
+            toks.push(Token { id, frame: frame0 + i as u32, logp: m - lse });
+            self.advance(dec, id);
+            rounds += 1;
+            if rounds >= maxsym {
+                i += 1;
+                rounds = 0;
+            }
+            // the decoder output changed: the cached logits for later frames no longer apply
+            crate::pool::give(core::mem::take(&mut cache));
+            cache_rows = 0;
+        }
+        if !cache.is_empty() {
+            crate::pool::give(cache);
         }
         toks
     }
@@ -2154,33 +2278,77 @@ impl Model {
         let (out, ids) = &self.joiner.out[lang];
         let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // (score, hyp, output index, token logp)
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
+        let jd = self.joiner.enc.n();
+        let mut hrows: Vec<f32> = vec![0.0; beam * jd];
         for i in 0..t {
             cand.clear();
             let nh = hyps.len();
-            let hrows = self.joint_rows(&ep, i, &hyps.iter().map(|h| &h.dec).collect::<Vec<_>>());
-            let lg = out.apply(&hrows, nh);
-            let vn = lg.len() / nh;
+            hrows.resize(nh * jd, 0.0);
             for (hi, hy) in hyps.iter().enumerate() {
-                let logit = &lg[hi * vn..(hi + 1) * vn];
-                let m = logit.iter().cloned().fold(f32::MIN, f32::max);
-                let lse = crate::kernels::log_sum_exp(logit, m);
-                for (k, &v) in logit.iter().enumerate() {
-                    let mut score = hy.logp + v - lse;
-                    if let Some(cg) = ctx {
-                        let id = ids[k];
-                        if id != 0 {
-                            score += cg.delta(hy.ctx, id);
+                let (hr, e) = (&mut hrows[hi * jd..(hi + 1) * jd], &ep[i * jd..(i + 1) * jd]);
+                crate::kernels::vector(#[inline(always)] || hr.iter_mut().zip(e).zip(&hy.dec.out).for_each(|((v, e), o)| *v = tanh(e + o)));
+            }
+            #[cfg(feature = "std")]
+            let _pt = crate::prof::Timer::start(10);
+            let lg = out.apply(&hrows, nh);
+            #[cfg(feature = "std")]
+            drop(_pt);
+            let vn = lg.len() / nh;
+            let mut lg = lg;
+            if ctx.is_none() && beam <= 16 {
+                let mut top = [(0f32, 0u32); 16];
+                for (hi, hy) in hyps.iter().enumerate() {
+                    let logit = &mut lg[hi * vn..(hi + 1) * vn];
+                    let cnt = crate::kernels::top_k(logit, beam, &mut top);
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let m = top[0].0;
+                    #[cfg(feature = "std")]
+                    let _pt = crate::prof::Timer::start(12);
+                    let lse = crate::kernels::log_sum_exp(logit, m);
+                    #[cfg(feature = "std")]
+                    drop(_pt);
+                    for &(v, kk) in &top[..cnt] {
+                        let k = kk as usize;
+                        let score = hy.logp + v - lse;
+                        if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
+                            let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
+                            cand.insert(pos, (score, hi, k, v - lse));
+                            if cand.len() > beam {
+                                cand.pop();
+                            }
                         }
                     }
-                    if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
-                        let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
-                        cand.insert(pos, (score, hi, k, v - lse));
-                        if cand.len() > beam {
-                            cand.pop();
+                }
+            } else {
+                for (hi, hy) in hyps.iter().enumerate() {
+                    let logit = &lg[hi * vn..(hi + 1) * vn];
+                    let m = logit.iter().cloned().fold(f32::MIN, f32::max);
+                    #[cfg(feature = "std")]
+                    let _pt = crate::prof::Timer::start(12);
+                    let lse = crate::kernels::log_sum_exp(logit, m);
+                    #[cfg(feature = "std")]
+                    drop(_pt);
+                    for (k, &v) in logit.iter().enumerate() {
+                        let mut score = hy.logp + v - lse;
+                        if let Some(cg) = ctx {
+                            let id = ids[k];
+                            if id != 0 {
+                                score += cg.delta(hy.ctx, id);
+                            }
+                        }
+                        if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
+                            let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
+                            cand.insert(pos, (score, hi, k, v - lse));
+                            if cand.len() > beam {
+                                cand.pop();
+                            }
                         }
                     }
                 }
             }
+            crate::pool::give(lg);
             let n = cand.len();
             let mut next: Vec<Hyp> = Vec::with_capacity(n);
             for &(score, hi, k, lp) in &cand {
@@ -2204,7 +2372,11 @@ impl Model {
             pend.clear();
             pend.extend(next.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id));
             let mut decs: Vec<&mut Decoding> = next.iter_mut().filter(|h| h.pending).map(|h| { h.pending = false; &mut h.dec }).collect();
+            #[cfg(feature = "std")]
+            let _pt = crate::prof::Timer::start(11);
             self.advance_batch(&mut decs, &pend, &mut ihc);
+            #[cfg(feature = "std")]
+            drop(_pt);
             *hyps = next;
         }
     }
@@ -2414,18 +2586,89 @@ impl Model {
         }
     }
 
+    /// Start the full-context encoder output of `audio`: immediately ready on the CPU path, or an asynchronous
+    /// GPU encode completed with `encode_audio_ready` / `encode_audio_finish`.
+    pub(crate) fn encode_audio_start(&self, audio: &[f32], lang: usize) -> EncodeStart {
+        let t = Fbank::num_frames(audio.len());
+        if t < 16 {
+            return EncodeStart::Ready(None);
+        }
+        let feats = {
+            #[cfg(feature = "std")]
+            let _p = crate::prof::Timer::start(2);
+            #[cfg(feature = "std")]
+            {
+                static FB: std::sync::OnceLock<Fbank> = std::sync::OnceLock::new();
+                FB.get_or_init(Fbank::new).frames(audio, 0, t)
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                Fbank::new().frames(audio, 0, t)
+            }
+        };
+        #[cfg(all(feature = "std", feature = "cuda"))]
+        if let Some(gpu) = &self.gpu {
+            #[cfg(feature = "std")]
+            let _p = crate::prof::Timer::start(0);
+            if gpu.encode_begin(self, &feats, t, lang) {
+                return EncodeStart::Pending;
+            }
+        }
+        EncodeStart::Ready(Some(self.encode_full(&feats, t, lang)))
+    }
+
+    pub(crate) fn has_gpu(&self) -> bool {
+        #[cfg(all(feature = "std", feature = "cuda"))]
+        if self.gpu.is_some() {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn encode_audio_ready(&self) -> bool {
+        #[cfg(all(feature = "std", feature = "cuda"))]
+        if let Some(gpu) = &self.gpu {
+            return gpu.ready();
+        }
+        true
+    }
+
+    pub(crate) fn encode_audio_finish(&self) -> Option<(Vec<f32>, usize)> {
+        #[cfg(all(feature = "std", feature = "cuda"))]
+        if let Some(gpu) = &self.gpu {
+            #[cfg(feature = "std")]
+            let _p = crate::prof::Timer::start(0);
+            return gpu.finish();
+        }
+        None
+    }
+
     /// The full-context encoder output of `audio` (frames at 25 Hz x 512, their count); None if it is too short.
     pub fn encode_audio(&self, audio: &[f32], lang: usize) -> Option<(Vec<f32>, usize)> {
         let t = Fbank::num_frames(audio.len());
         if t < 16 {
             return None;
         }
-        let feats = Fbank::new().frames(audio, 0, t);
+        let feats = {
+            #[cfg(feature = "std")]
+            let _p = crate::prof::Timer::start(2);
+            #[cfg(feature = "std")]
+            {
+                static FB: std::sync::OnceLock<Fbank> = std::sync::OnceLock::new();
+                FB.get_or_init(Fbank::new).frames(audio, 0, t)
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                Fbank::new().frames(audio, 0, t)
+            }
+        };
         Some(self.encode_full(&feats, t, lang))
     }
 
     /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
+        #[cfg(feature = "std")]
+        let _p = crate::prof::Timer::start(3);
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
@@ -2458,6 +2701,8 @@ impl Model {
     /// `full_head` on an encoder output (`te` frames): greedy tokens, P(the speaker has finished). The output can then
     /// be decoded with `search` too (`file.rs`).
     pub fn head_on(&self, enc: &[f32], te: usize, lang: usize) -> (Vec<Token>, Option<f32>) {
+        #[cfg(feature = "std")]
+        let _p = crate::prof::Timer::start(4);
         if te == 0 {
             return (Vec::new(), None);
         }
@@ -2762,5 +3007,80 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
         assert!(Model::from_bytes(&bad).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_matches_cpu() {
+        let path = std::env::var("TINYASR_TEST_MODEL")
+            .unwrap_or_else(|_| "/tmp/opencode/model_en_es_it_pt.tzf".to_string());
+        let Ok(b) = std::fs::read(&path) else {
+            eprintln!("skipping gpu encoder test: model file not found at {path} (set TINYASR_TEST_MODEL)");
+            return;
+        };
+        let m = Model::from_bytes(&b).expect("parse model");
+        assert!(m.gpu.is_some(), "CUDA encoder did not initialize");
+        let t: usize = std::env::var("TINYASR_TEST_T").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        let mut seed = 123456789u64;
+        let mut feats = vec![0f32; t * 80];
+        for v in feats.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((seed >> 33) as f32) / ((1u64 << 30) as f32) - 1.0;
+        }
+        let (cpu, tc) = m.encode_full_cpu(&feats, t, 0);
+        let (gpu, te) = m.gpu.as_ref().unwrap().encode(&m, &feats, t, 0).expect("gpu encode");
+        println!("t={t} tc={tc} te={te} cpu_len={} gpu_len={}", cpu.len(), gpu.len());
+        assert_eq!(cpu.len(), gpu.len());
+        assert_eq!(tc, te);
+        let mut maxdiff = 0f32;
+        let mut sumdiff = 0f64;
+        let mut maxref = 0f32;
+        let mut big = 0usize;
+        for (a, b) in cpu.iter().zip(gpu.iter()) {
+            let d = (a - b).abs();
+            if d > maxdiff {
+                maxdiff = d;
+            }
+            sumdiff += d as f64;
+            maxref = maxref.max(a.abs());
+            if d > 1e-3 {
+                big += 1;
+            }
+        }
+        println!(
+            "maxdiff={maxdiff:.6} meandiff={:.8} maxref={maxref:.4} big={big}",
+            sumdiff / cpu.len() as f64
+        );
+        assert!(maxdiff < 1e-2, "GPU encoder mismatch maxdiff {maxdiff}");
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_profile_tests {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn gpu_profile_one() {
+        let path = std::env::var("TINYASR_TEST_MODEL")
+            .unwrap_or_else(|_| "/tmp/opencode/model_en_es_it_pt.tzf".to_string());
+        let Ok(b) = std::fs::read(&path) else {
+            eprintln!("skipping gpu profile test: model file not found at {path}");
+            return;
+        };
+        let m = Model::from_bytes(&b).unwrap();
+        let t: usize = std::env::var("TINYASR_TEST_T").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+        let mut feats = vec![0f32; t * 80];
+        let mut seed = 1u64;
+        for v in feats.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((seed >> 33) as f32) / ((1u64 << 30) as f32) - 1.0;
+        }
+        let t0 = std::time::Instant::now();
+        let (g, te) = m.gpu.as_ref().unwrap().encode(&m, &feats, t, 0).unwrap();
+        eprintln!("gpu encode t={t} te={te} len={} wall={:.3}ms", g.len(), t0.elapsed().as_secs_f64() * 1e3);
     }
 }

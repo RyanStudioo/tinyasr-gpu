@@ -316,6 +316,8 @@ pub unsafe extern "C" fn tinyasr_free(m: *mut Models) {
     if !m.is_null() {
         // SAFETY: m came from tinyasr_load.
         drop(unsafe { Box::from_raw(m) });
+        #[cfg(feature = "std")]
+        crate::prof::dump();
     }
 }
 

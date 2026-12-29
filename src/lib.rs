@@ -44,6 +44,86 @@ extern crate alloc;
 
 mod compat;
 mod context;
+#[cfg(all(feature = "std", feature = "cuda"))]
+mod cuda;
+
+/// Optional coarse phase timers (`TINYASR_PROFILE=1`): printed when the models are freed.
+#[cfg(feature = "std")]
+pub(crate) mod prof {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+
+    static ON: OnceLock<bool> = OnceLock::new();
+    static NAMES: [&str; 16] = [
+        "gpu_encode",
+        "cpu_encode",
+        "fbank",
+        "search",
+        "head_on",
+        "vad",
+        "file_push",
+        "file_next",
+        "total_file",
+        "other",
+        "out_apply",
+        "advance",
+        "lse",
+        "beam_other",
+        "vad_front",
+        "vad_lstm",
+    ];
+    static TM: [AtomicU64; 16] = [
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    ];
+    static CNT: [AtomicU64; 16] = [
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    ];
+    pub(crate) fn on() -> bool {
+        *ON.get_or_init(|| std::env::var("TINYASR_PROFILE").as_deref() == Ok("1"))
+    }
+    pub(crate) struct Timer(pub usize, std::time::Instant);
+    impl Timer {
+        pub(crate) fn start(i: usize) -> Self {
+            Timer(i, std::time::Instant::now())
+        }
+    }
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if on() {
+                TM[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                CNT[self.0].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    pub(crate) fn dump() {
+        if !on() {
+            return;
+        }
+        let mut any = false;
+        for i in 0..TM.len() {
+            if CNT[i].load(Ordering::Relaxed) > 0 {
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        eprintln!("tinyasr profile:");
+        for i in 0..TM.len() {
+            let ns = TM[i].load(Ordering::Relaxed);
+            let c = CNT[i].load(Ordering::Relaxed);
+            if c > 0 {
+                eprintln!("  {:12} {:8.3} ms  ({:6} calls, {:8.3} ms/call)", NAMES[i], ns as f64 / 1e6, c, ns as f64 / 1e3 / c as f64);
+            }
+        }
+    }
+}
 mod fbank;
 mod kernels;
 pub mod lid;

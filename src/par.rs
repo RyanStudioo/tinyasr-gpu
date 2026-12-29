@@ -20,7 +20,7 @@ pub fn block_rows(rows: usize, max: usize) -> usize {
     if t < 2 {
         return max;
     }
-    rows.div_ceil(4 * t).div_ceil(8).saturating_mul(8).clamp(16, max)
+    rows.div_ceil(4 * t).div_ceil(8).saturating_mul(8).clamp(8, max)
 }
 
 #[cfg(feature = "std")]

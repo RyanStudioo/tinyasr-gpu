@@ -61,7 +61,7 @@ mod imp {
     use std::sync::Mutex;
 
     /// Smaller buffers are the allocator's business (values).
-    const MIN: usize = 4096;
+    const MIN: usize = 256;
     /// Values kept at most (12 MiB).
     const CAP: usize = 3 << 20;
 
