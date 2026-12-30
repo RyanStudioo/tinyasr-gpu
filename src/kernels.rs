@@ -1852,7 +1852,7 @@ impl Quant {
         let ng = k / group;
         let np = n.div_ceil(wd);
         let mut w = vec![0u8; np * pb];
-        let mut s = crate::pool::zeros(np * ng * wd);
+        let mut s = vec![0.0f32; np * ng * wd];
         for j in 0..n {
             let (jp, o) = (j / wd, j % wd);
             for kk in 0..k {
@@ -1868,6 +1868,103 @@ impl Quant {
             }
             for c in 0..ng {
                 s[(jp * ng + c) * wd + o] = scale(j, c) / if int4 { 16.0 } else { 1.0 };
+            }
+        }
+        Quant { n, k, group, int4, lay, w, s }
+    }
+
+    /// Fast path for row-major integer tensors as stored in `.tzf`: `raw` rows of `row` codes
+    /// (int8, or int4 two per byte, low nibble first, stored offset by +8), `scales` one per
+    /// `group` codes (`row / group` per row). `row_ids` picks output rows of the source (or all in
+    /// order); `k cols` must be whole groups. Produces exactly the same bytes as `new` would for
+    /// the equivalent closures, just copying packed blocks instead of visiting every code.
+    pub(crate) fn from_stored(
+        n: usize,
+        k: usize,
+        group: usize,
+        bits: u8,
+        row: usize,
+        raw: &[u8],
+        scales: &[f32],
+        row_ids: Option<&[u32]>,
+    ) -> Quant {
+        let lay = if path() == Path::Dot { Lay::Dot4 } else { Lay::Pair };
+        Quant::from_stored_lay(n, k, group, bits, row, lay, raw, scales, row_ids)
+    }
+
+    fn from_stored_lay(
+        n: usize,
+        k: usize,
+        group: usize,
+        bits: u8,
+        row: usize,
+        lay: Lay,
+        raw: &[u8],
+        scales: &[f32],
+        row_ids: Option<&[u32]>,
+    ) -> Quant {
+        assert!(bits == 4 || bits == 8);
+        assert!(n > 0 && group > 0 && group % 16 == 0 && k % group == 0 && row >= k && row % group == 0);
+        let int4 = bits == 4;
+        let wd = lay.width();
+        let pb = k * wd / if int4 { 2 } else { 1 };
+        let ng = k / group;
+        let np = n.div_ceil(wd);
+        let mut w = vec![0u8; np * pb];
+        let mut s = vec![0.0f32; np * ng * wd];
+        let stride = if int4 { row / 2 } else { row };
+        let raw_need = if int4 { k / 2 } else { k };
+        let row_groups = row / group;
+        let div = if int4 { 16.0 } else { 1.0 };
+        for jp in 0..np {
+            let base = jp * wd;
+            let cnt = (n - base).min(wd);
+            for o in 0..cnt {
+                let src_j = match row_ids {
+                    Some(ids) => ids[base + o] as usize,
+                    None => base + o,
+                };
+                let row_raw = &raw[src_j * stride..src_j * stride + raw_need];
+                let dst_panel = &mut w[jp * pb..(jp + 1) * pb];
+                match (lay, int4) {
+                    (Lay::Pair, true) => {
+                        for (kb, blk) in row_raw.chunks_exact(8).enumerate() {
+                            let dst = &mut dst_panel[kb * 64 + o * 8..kb * 64 + o * 8 + 8];
+                            let src = [blk[0] ^ 0x88, blk[1] ^ 0x88, blk[2] ^ 0x88, blk[3] ^ 0x88,
+                                       blk[4] ^ 0x88, blk[5] ^ 0x88, blk[6] ^ 0x88, blk[7] ^ 0x88];
+                            let lo = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                            let hi = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
+                            for (q, d) in dst.iter_mut().enumerate() {
+                                *d = (((lo >> (4 * q)) & 15) | (((hi >> (4 * q)) & 15) << 4)) as u8;
+                            }
+                        }
+                    }
+                    (Lay::Pair, false) => {
+                        for (kb, blk) in row_raw.chunks_exact(8).enumerate() {
+                            dst_panel[kb * 64 + o * 8..kb * 64 + o * 8 + 8].copy_from_slice(blk);
+                        }
+                    }
+                    (Lay::Dot4, true) => {
+                        for (kb, blk) in row_raw.chunks_exact(4).enumerate() {
+                            let dst = &mut dst_panel[kb * 32 + o * 4..kb * 32 + o * 4 + 4];
+                            let b = [blk[0] ^ 0x88, blk[1] ^ 0x88, blk[2] ^ 0x88, blk[3] ^ 0x88];
+                            let lo = u16::from_le_bytes([b[0], b[1]]);
+                            let hi = u16::from_le_bytes([b[2], b[3]]);
+                            for (q, d) in dst.iter_mut().enumerate() {
+                                *d = (((lo >> (4 * q)) & 15) | (((hi >> (4 * q)) & 15) << 4)) as u8;
+                            }
+                        }
+                    }
+                    (Lay::Dot4, false) => {
+                        for (kb, blk) in row_raw.chunks_exact(4).enumerate() {
+                            dst_panel[kb * 32 + o * 4..kb * 32 + o * 4 + 4].copy_from_slice(blk);
+                        }
+                    }
+                }
+                let sp = src_j * row_groups;
+                for c in 0..ng {
+                    s[(jp * ng + c) * wd + o] = scales[sp + c] / div;
+                }
             }
         }
         Quant { n, k, group, int4, lay, w, s }
@@ -4269,6 +4366,50 @@ impl QuantF {
         QuantF { n, k, q, s, wide: None, vi8 }
     }
 
+    /// Fast path from a stored row-major int8 tensor with one scale per row (rows of `k` bytes,
+    /// `scales` per source row). `row_ids` selects output rows of the source, in order.
+    pub(crate) fn from_i8_stored(n: usize, k: usize, raw: &[u8], scales: &[f32], row_ids: Option<&[u32]>) -> QuantF {
+        assert!(n > 0 && k > 0);
+        let int = (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))
+            && matches!(path(), Path::Neon | Path::Dot | Path::Mmla)
+            && k % 16 == 0;
+        if int {
+            let wide = Quant::from_stored(n, k, k, 8, k, raw, scales, row_ids);
+            return QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: Some(wide), vi8: None };
+        }
+        #[cfg(target_arch = "x86_64")]
+        let vi8 = if k % 16 == 0 && k >= 512 && n >= 512 && path() == Path::X86 {
+            Some(Quant::from_stored(n, k, k, 8, k, raw, scales, row_ids))
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let vi8 = None;
+        let np = n.div_ceil(NR);
+        let mut q = vec![0i8; np * k * NR];
+        let mut s = vec![0f32; np * NR];
+        for jp in 0..np {
+            let base = jp * NR;
+            let cnt = (n - base).min(NR);
+            let mut off = [0usize; NR];
+            for l in 0..cnt {
+                let src_j = match row_ids {
+                    Some(ids) => ids[base + l] as usize,
+                    None => base + l,
+                };
+                off[l] = src_j * k;
+                s[base + l] = scales[src_j];
+            }
+            for p in 0..k {
+                let dst = &mut q[(jp * k + p) * NR..(jp * k + p) * NR + NR];
+                for l in 0..cnt {
+                    dst[l] = raw[off[l] + p] as i8;
+                }
+            }
+        }
+        QuantF { n, k, q, s, wide: None, vi8 }
+    }
+
     fn gemm(&self, a: &[f32], m: usize, bias: Option<&[f32]>) -> Vec<f32> {
         assert!(a.len() >= m * self.k);
         if let Some(w) = &self.wide {
@@ -6515,6 +6656,93 @@ mod tests {
                     let mut got = vec![0f32; k * NR];
                     unsafe { x86::widen8(int4, &w, &s, k, g, &mut got, c0) };
                     assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "widen8 k{k} g{g} int4 {int4}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_stored_matches_with_layout() {
+        let mut seed = 99;
+        for &(n, k, g, bits, row) in &[
+            (5, 64, 16, 4, 64),
+            (19, 128, 64, 4, 128),
+            (9, 192, 64, 4, 256),
+            (13, 96, 32, 8, 96),
+            (1, 64, 64, 8, 128),
+            (17, 512, 128, 4, 512),
+        ] {
+            let nsrc = n + 3;
+            let stride = if bits == 4 { row / 2 } else { row };
+            let raw: Vec<u8> = (0..nsrc * stride).map(|_| (rnd(&mut seed).abs() * 255.0) as u8).collect();
+            let scales: Vec<f32> = (0..nsrc * (row / g)).map(|_| 0.01 + rnd(&mut seed).abs()).collect();
+            let ids: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % nsrc) as u32).collect();
+            for idsopt in [None, Some(&ids[..])] {
+                for &lay in &[Lay::Pair, Lay::Dot4] {
+                    let got = Quant::from_stored_lay(n, k, g, bits, row, lay, &raw, &scales, idsopt);
+                    let src_j = |j: usize| match idsopt {
+                        Some(ids) => ids[j] as usize,
+                        None => j,
+                    };
+                    let code = |j: usize, p: usize| -> i8 {
+                        let i = src_j(j) * row + p;
+                        if bits == 4 {
+                            let b = raw[i / 2];
+                            ((if i % 2 == 0 { b & 15 } else { b >> 4 }) as i8) - 8
+                        } else {
+                            raw[i] as i8
+                        }
+                    };
+                    let scale = |j: usize, c: usize| scales[src_j(j) * (row / g) + c];
+                    let want = Quant::with_layout(n, k, g, bits == 4, lay, code, scale);
+                    assert_eq!(got.n, want.n);
+                    assert_eq!(got.k, want.k);
+                    assert_eq!(got.group, want.group);
+                    assert_eq!(got.int4, want.int4);
+                    assert_eq!(got.lay, want.lay);
+                    assert_eq!(got.w, want.w, "n{n} k{k} g{g} bits{bits} row{row} {lay:?} ids {}", idsopt.is_some());
+                    assert_eq!(got.s.len(), want.s.len());
+                    assert!(got.s.iter().zip(&want.s).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantf_from_i8_stored_matches_new() {
+        let mut seed = 101;
+        for &(n, k) in &[(7, 32), (37, 64), (5, 512), (513, 512)] {
+            let nsrc = n + 4;
+            let raw: Vec<u8> = (0..nsrc * k).map(|_| (rnd(&mut seed).abs() * 255.0) as u8).collect();
+            let scales: Vec<f32> = (0..nsrc).map(|_| 0.01 + rnd(&mut seed).abs()).collect();
+            let ids: Vec<u32> = (0..n).map(|i| ((i * 5 + 2) % nsrc) as u32).collect();
+            for idsopt in [None, Some(&ids[..])] {
+                let got = QuantF::from_i8_stored(n, k, &raw, &scales, idsopt);
+                let src_j = |j: usize| match idsopt {
+                    Some(ids) => ids[j] as usize,
+                    None => j,
+                };
+                let want = QuantF::new(n, k, |j, p| raw[src_j(j) * k + p] as i8, |j| scales[src_j(j)]);
+                assert_eq!(got.n, want.n);
+                assert_eq!(got.k, want.k);
+                assert_eq!(got.q, want.q);
+                assert_eq!(got.s.len(), want.s.len());
+                assert!(got.s.iter().zip(&want.s).all(|(a, b)| a.to_bits() == b.to_bits()));
+                match (&got.wide, &want.wide) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!(a.w, b.w);
+                        assert_eq!(a.s, b.s);
+                    }
+                    (None, None) => {}
+                    _ => panic!("wide mismatch"),
+                }
+                match (&got.vi8, &want.vi8) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!(a.w, b.w);
+                        assert_eq!(a.s, b.s);
+                    }
+                    (None, None) => {}
+                    _ => panic!("vi8 mismatch"),
                 }
             }
         }

@@ -772,7 +772,7 @@ impl ZapEncoder {
             }
             let (proj, proj_t) = match pdata {
                 Data::Int(q) if q.row == full_dim && q.group % 16 == 0 => {
-                    let proj_w = Weight::Int(Quant::new(dim, full_dim, q.group, q.bits == 4, |j, p| q.code(j, p), |j, c| q.scale(j, c * q.group)));
+                    let proj_w = Weight::Int(Quant::from_stored(dim, full_dim, q.group, q.bits, q.row, q.raw(), q.scales(), None));
                     let pw_f32 = Data::Int(q).f32(&pd_dims);
                     let pwt_f32 = transpose_2d(&pw_f32, dim, full_dim);
                     (Linear { w: proj_w, b: None }, Linear { w: Weight::F32(Packed::from_rows(&pwt_f32, full_dim, dim)), b: None })

@@ -116,6 +116,15 @@ impl Ints<'_> {
     pub(crate) fn per_row(&self, k: usize) -> bool {
         self.bits == 8 && self.row == k && self.group == k
     }
+
+    /// The packed raw codes as stored in the file and their (already converted) scales.
+    pub(crate) fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub(crate) fn scales(&self) -> &[f32] {
+        &self.scale
+    }
 }
 
 impl Data<'_> {
@@ -453,7 +462,7 @@ impl<'a> Tensors<'a> {
         let w = match data {
             // integer weights stay integer (int4 packed two per byte) when the groups tile the row in steps of 16
             Data::Int(q) if q.row == kk && q.group % 16 == 0 => {
-                Weight::Int(Quant::new(rows, kk, q.group, q.bits == 4, |j, p| q.code(j, p), |j, c| q.scale(j, c * q.group)))
+                Weight::Int(Quant::from_stored(rows, kk, q.group, q.bits, q.row, q.raw(), q.scales(), None))
             }
             data => Weight::F32(Packed::from_rows(&data.f32(&d), rows, kk)),
         };
@@ -1659,8 +1668,8 @@ impl Model {
         }
         let dec_emb = match demb {
             Data::Int(q) if q.per_row(dec_dim) => Emb::I8 {
-                q: (0..dd[0] * dec_dim).map(|i| q.code(i / dec_dim, i % dec_dim)).collect(),
-                s: (0..dd[0]).map(|r| q.scale(r, 0)).collect(),
+                q: q.raw()[..dd[0] * dec_dim].iter().map(|&b| b as i8).collect(),
+                s: q.scales()[..dd[0]].to_vec(),
                 d: dec_dim,
             },
             data => Emb::F32(data.f32(&dd), dec_dim),
@@ -1752,7 +1761,7 @@ impl Model {
                     ids.retain(|&i| !w.pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
                 }
                 let lw = match &jw {
-                    Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
+                    Ok(q) => Weight::I8(QuantF::from_i8_stored(ids.len(), jdim, q.raw(), q.scales(), Some(&ids))),
                     Err(jw) => {
                         let mut rows = Vec::with_capacity(ids.len() * jdim);
                         for &i in &ids {
