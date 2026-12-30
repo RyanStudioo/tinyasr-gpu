@@ -144,12 +144,13 @@ jobs:
       - name: Inspect wheels
         run: |
           ls -lh dist
-          unzip -l dist/tinyasr_gpu-*.whl
-          unzip -l dist/tinyasr_gpu_cu12-*.whl
-          unzip -l dist/tinyasr_gpu_cu13-*.whl
+          for wheel in dist/*.whl; do
+            echo "== ${wheel}"
+            unzip -l "${wheel}"
+          done
           for variant in cu12 cu13; do
             unzip -p dist/tinyasr_gpu_${variant}-*.whl \
-              "tinyasr_gpu/_native_${variant}*.so" > "/tmp/${variant}.so"
+              "tinyasr_gpu/_native_cuda*.so" > "/tmp/${variant}.so"
             if readelf -d "/tmp/${variant}.so" | grep -E 'NEEDED.*(libcudart|libcuda)'; then
               echo "${variant} wheel must not link libcudart/libcuda dynamically" >&2
               exit 1
@@ -157,9 +158,10 @@ jobs:
           done
       - name: Validate backend selection
         run: |
+          base_wheel="$(ls dist/tinyasr_gpu-0.1.0-*-manylinux_2_28_x86_64.whl)"
           python3 -m venv /tmp/venv-base
           /tmp/venv-base/bin/pip install --quiet platformdirs
-          /tmp/venv-base/bin/pip install --quiet --no-deps dist/tinyasr_gpu-0.1.0-*.whl
+          /tmp/venv-base/bin/pip install --quiet --no-deps "${base_wheel}"
           /tmp/venv-base/bin/python - <<'PY'
           import json
           import tinyasr_gpu
@@ -177,7 +179,7 @@ jobs:
             python3 -m venv "$venv"
             "$venv/bin/pip" install --quiet platformdirs
             "$venv/bin/pip" install --quiet --no-deps \
-              dist/tinyasr_gpu-0.1.0-*.whl dist/tinyasr_gpu_${variant}-0.1.0-*.whl
+              "${base_wheel}" dist/tinyasr_gpu_${variant}-0.1.0-*.whl
             "$venv/bin/python" - "$variant" <<'PY'
           import sys
           import tinyasr_gpu
@@ -185,7 +187,7 @@ jobs:
           expected = sys.argv[1]
           info = tinyasr_gpu.cuda_info()
           assert info["variant"] == expected, info
-          assert info["backend_module"] == f"_native_{expected}", info
+          assert info["backend_module"] == f"_native_cuda{expected[2:]}", info
           assert info["cuda_built"] is True, info
           assert info["toolkit"].startswith(expected[2:] + "."), info
           assert "sm_80" in info["archs"] and "sm_120" in info["archs"], info
