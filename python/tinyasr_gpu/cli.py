@@ -1,4 +1,4 @@
-"""Command-line interface for tinyasr-cuda."""
+"""Command-line interface for tinyasr-gpu."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def _cmd_stream(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="tinyasr-cuda", description="Local speech recognition with TinyASR"
+        prog="tinyasr-gpu", description="Local speech recognition with TinyASR"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

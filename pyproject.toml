@@ -4,7 +4,7 @@ build-backend = "_tinyasr_build"
 backend-path = ["."]
 
 [project]
-name = "tinyasr-cuda"
+name = "tinyasr-gpu"
 version = "0.1.0"
 description = "Local speech recognition with TinyASR, with an optional CUDA backend"
 readme = "README.md"
@@ -24,21 +24,21 @@ classifiers = [
 
 [project.optional-dependencies]
 # Optional prebuilt CUDA backends. Each variant package provides an extra
-# extension module (_native_cuda12 / _native_cuda13) selected by tinyasr_cuda.
+# extension module (_native_cuda12 / _native_cuda13) selected by tinyasr_gpu.
 cu12 = [
-    "tinyasr-cuda-cu12==0.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "tinyasr-gpu-cu12==0.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 cu13 = [
-    "tinyasr-cuda-cu13==0.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "tinyasr-gpu-cu13==0.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [project.scripts]
-tinyasr-cuda = "tinyasr_cuda.cli:main"
+tinyasr-gpu = "tinyasr_gpu.cli:main"
 
 [tool.maturin]
 manifest-path = "bindings/python/Cargo.toml"
 python-source = "python"
-module-name = "tinyasr_cuda._native"
+module-name = "tinyasr_gpu._native"
 strip = true
 include = [{ path = "_tinyasr_build.py", format = "sdist" }]
 exclude = [

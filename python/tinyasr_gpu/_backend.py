@@ -1,7 +1,7 @@
-"""Locate and select the native backend for :mod:`tinyasr_cuda`.
+"""Locate and select the native backend for :mod:`tinyasr_gpu`.
 
 The base wheel always ships the CPU extension ``_native``. Optional CUDA backend
-wheels (``tinyasr-cuda-cu12`` / ``tinyasr-cuda-cu13``) add ``_native_cuda12`` /
+wheels (``tinyasr-gpu-cu12`` / ``tinyasr-gpu-cu13``) add ``_native_cuda12`` /
 ``_native_cuda13`` next to it. Selection order:
 
 1. ``TINYASR_CUDA_VARIANT=cu12|cu13|cpu`` forces a backend.
@@ -72,7 +72,7 @@ def _load() -> tuple[ModuleType, str, str, str]:
             hint = (
                 ""
                 if requested == "cpu"
-                else f'; install it with `pip install "tinyasr-cuda[{requested}]"`'
+                else f'; install it with `pip install "tinyasr-gpu[{requested}]"`'
             )
             raise ImportError(
                 f"TINYASR_CUDA_VARIANT={requested!r} selected, but backend "
@@ -87,7 +87,7 @@ def _load() -> tuple[ModuleType, str, str, str]:
             actual = str(getattr(module, "variant", variant))
             return module, actual, module_name, "auto"
     raise ImportError(
-        "tinyasr_cuda native extension is not built; install a wheel or run `maturin develop`"
+        "tinyasr_gpu native extension is not built; install a wheel or run `maturin develop`"
     )
 
 

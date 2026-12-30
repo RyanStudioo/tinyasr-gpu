@@ -31,7 +31,7 @@ def cache_dir() -> Path:
     return (
         Path(override).expanduser()
         if override
-        else Path(user_cache_path("tinyasr-cuda"))
+        else Path(user_cache_path("tinyasr-gpu"))
     )
 
 

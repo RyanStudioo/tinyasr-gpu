@@ -144,12 +144,12 @@ jobs:
       - name: Inspect wheels
         run: |
           ls -lh dist
-          unzip -l dist/tinyasr_cuda-*.whl
-          unzip -l dist/tinyasr_cuda_cu12-*.whl
-          unzip -l dist/tinyasr_cuda_cu13-*.whl
+          unzip -l dist/tinyasr_gpu-*.whl
+          unzip -l dist/tinyasr_gpu_cu12-*.whl
+          unzip -l dist/tinyasr_gpu_cu13-*.whl
           for variant in cu12 cu13; do
-            unzip -p dist/tinyasr_cuda_${variant}-*.whl \
-              "tinyasr_cuda/_native_${variant}*.so" > "/tmp/${variant}.so"
+            unzip -p dist/tinyasr_gpu_${variant}-*.whl \
+              "tinyasr_gpu/_native_${variant}*.so" > "/tmp/${variant}.so"
             if readelf -d "/tmp/${variant}.so" | grep -E 'NEEDED.*(libcudart|libcuda)'; then
               echo "${variant} wheel must not link libcudart/libcuda dynamically" >&2
               exit 1
@@ -159,31 +159,31 @@ jobs:
         run: |
           python3 -m venv /tmp/venv-base
           /tmp/venv-base/bin/pip install --quiet platformdirs
-          /tmp/venv-base/bin/pip install --quiet --no-deps dist/tinyasr_cuda-0.1.0-*.whl
+          /tmp/venv-base/bin/pip install --quiet --no-deps dist/tinyasr_gpu-0.1.0-*.whl
           /tmp/venv-base/bin/python - <<'PY'
           import json
-          import tinyasr_cuda
+          import tinyasr_gpu
 
-          info = tinyasr_cuda.cuda_info()
+          info = tinyasr_gpu.cuda_info()
           assert info["variant"] == "cpu", info
           assert info["backend_module"] == "_native", info
           assert info["cuda_built"] is False, info
           print(json.dumps(info, indent=2))
           PY
-          /tmp/venv-base/bin/tinyasr-cuda doctor --json >/dev/null
+          /tmp/venv-base/bin/tinyasr-gpu doctor --json >/dev/null
 
           for variant in cu12 cu13; do
             venv="/tmp/venv-${variant}"
             python3 -m venv "$venv"
             "$venv/bin/pip" install --quiet platformdirs
             "$venv/bin/pip" install --quiet --no-deps \
-              dist/tinyasr_cuda-0.1.0-*.whl dist/tinyasr_cuda_${variant}-0.1.0-*.whl
+              dist/tinyasr_gpu-0.1.0-*.whl dist/tinyasr_gpu_${variant}-0.1.0-*.whl
             "$venv/bin/python" - "$variant" <<'PY'
           import sys
-          import tinyasr_cuda
+          import tinyasr_gpu
 
           expected = sys.argv[1]
-          info = tinyasr_cuda.cuda_info()
+          info = tinyasr_gpu.cuda_info()
           assert info["variant"] == expected, info
           assert info["backend_module"] == f"_native_{expected}", info
           assert info["cuda_built"] is True, info
@@ -192,12 +192,12 @@ jobs:
           print(info["backend_module"], info["toolkit"], len(info["archs"]))
           PY
             TINYASR_CUDA_VARIANT=cpu "$venv/bin/python" - <<'PY'
-          import tinyasr_cuda
+          import tinyasr_gpu
 
-          info = tinyasr_cuda.cuda_info()
+          info = tinyasr_gpu.cuda_info()
           assert info["backend_module"] == "_native", info
           PY
-            "$venv/bin/tinyasr-cuda" doctor >/dev/null
+            "$venv/bin/tinyasr-gpu" doctor >/dev/null
           done
           /tmp/venv-base/bin/python -m unittest discover -s tests -v
 

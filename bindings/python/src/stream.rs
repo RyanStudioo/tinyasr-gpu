@@ -9,7 +9,7 @@ use tinyasr::{Event, Models, Options, Session};
 
 use crate::{into_words, lock_if_gpu, Words};
 
-pyo3::create_exception!(tinyasr_cuda, StreamLimitError, PyValueError);
+pyo3::create_exception!(tinyasr_gpu, StreamLimitError, PyValueError);
 
 const MAX_PUSH_SAMPLES: usize = 16_000; // 1 second at 16 kHz
 const MAX_SESSION_SAMPLES: usize = 5 * 60 * MAX_PUSH_SAMPLES;

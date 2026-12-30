@@ -1,6 +1,6 @@
 """Local speech recognition with TinyASR, including an optional CUDA backend.
 
-    from tinyasr_cuda import Model
+    from tinyasr_gpu import Model
 
     model = Model("en-fa", threads=2)
     result = model.transcribe("audio.wav", language="en")

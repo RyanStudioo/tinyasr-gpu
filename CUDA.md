@@ -7,7 +7,7 @@ toolkit (`CUDA_HOME` / `TINYASR_NVCC` can override it).
 
 ## What was rewritten
 
-`cuda/tinyasr_cuda.cu` implements the Zipformer2 full-context encoder on the GPU; `src/cuda.rs`
+`cuda/tinyasr_gpu.cu` implements the Zipformer2 full-context encoder on the GPU; `src/cuda.rs`
 uploads the already-loaded model weights as opaque GPU descriptors and runs the pass.  The
 The CPU kernels in `src/kernels.rs` remain as a fallback (`TINYASR_CUDA=0`) and include the
 CPU optimizations below; the crate still builds without `--features cuda`.
@@ -40,7 +40,7 @@ Engine kernels (all custom CUDA, no BLAS/cuBLAS dependency):
 
 End-to-end performance work:
 - **Asynchronous GPU/CPU pipeline** (`src/file.rs`, `src/model.rs`, `src/cuda.rs`,
-  `cuda/tinyasr_cuda.cu`): `tinyasr_gpu_encode_begin` launches kernels and records an event;
+  `cuda/tinyasr_gpu.cu`): `tinyasr_gpu_encode_begin` launches kernels and records an event;
   `tinyasr_gpu_ready`/`_end` poll and copy results. While a GPU encode is in flight (EOU
   probes or final pieces), the file transcription advances VAD on buffered audio and overlaps
   CPU search/head work; next EOU probes and next-piece encodes are speculatively launched

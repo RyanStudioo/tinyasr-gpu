@@ -9,8 +9,8 @@ const MIN_SM: u32 = 80;
 const PORTABLE_ARCHS: &[u32] = &[80, 86, 87, 89, 90, 100, 120];
 
 fn main() {
-    println!("cargo:rerun-if-changed=cuda/tinyasr_cuda.cu");
-    println!("cargo:rerun-if-changed=cuda/tinyasr_cuda.h");
+    println!("cargo:rerun-if-changed=cuda/tinyasr_gpu.cu");
+    println!("cargo:rerun-if-changed=cuda/tinyasr_gpu.h");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=TINYASR_NVCC");
@@ -57,9 +57,9 @@ fn main() {
     println!("cargo:rustc-env=TINYASR_CUDA_BUILD_TOOLKIT={}", plan.nvcc.version_str());
     println!("cargo:rustc-env=TINYASR_CUDA_BUILD_ARCHS={}", arch_labels.join(","));
 
-    let cu = PathBuf::from("cuda/tinyasr_cuda.cu");
-    let obj = out_dir.join("tinyasr_cuda.o");
-    let lib = out_dir.join("libtinyasr_cuda.a");
+    let cu = PathBuf::from("cuda/tinyasr_gpu.cu");
+    let obj = out_dir.join("tinyasr_gpu.o");
+    let lib = out_dir.join("libtinyasr_gpu.a");
 
     let mut cmd = Command::new(&nvcc.path);
     cmd.arg("-O3").arg("-std=c++17");
@@ -101,7 +101,7 @@ fn main() {
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=tinyasr_cuda");
+    println!("cargo:rustc-link-lib=static=tinyasr_gpu");
     println!("cargo:rustc-link-search=native={}", plan.lib_dir.display());
     if target_os != "windows" {
         println!("cargo:rustc-link-lib=dylib=stdc++");

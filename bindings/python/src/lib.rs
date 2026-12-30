@@ -1,4 +1,4 @@
-//! Python extension module (`tinyasr_cuda._native`) for the tinyasr Rust library.
+//! Python extension module (`tinyasr_gpu._native`) for the tinyasr Rust library.
 //!
 //! Built with maturin. `--features cuda` enables the CUDA full-context encoder; without it the
 //! extension is CPU-only. The GIL is released around model loading and inference.

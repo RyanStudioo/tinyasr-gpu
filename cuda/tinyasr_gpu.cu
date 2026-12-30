@@ -6,7 +6,7 @@
  *   integer dot products are exact i32, and groups are folded in f32 in
  *   increasing group order with separate mul/add and bias added last.
  */
-#include "tinyasr_cuda.h"
+#include "tinyasr_gpu.h"
 
 #include <cuda_runtime.h>
 #include <cstdio>

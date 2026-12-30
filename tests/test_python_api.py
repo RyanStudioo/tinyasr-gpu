@@ -1,4 +1,4 @@
-"""Smoke tests for the tinyasr-cuda Python package.
+"""Smoke tests for the tinyasr-gpu Python package.
 
 Run after building/installing the wheel or with `maturin develop`:
 
@@ -23,11 +23,11 @@ import unittest
 from pathlib import Path
 
 try:
-    import tinyasr_cuda
-    from tinyasr_cuda import Commit, Model, Partial, StreamLimitError
-    from tinyasr_cuda import _models
+    import tinyasr_gpu
+    from tinyasr_gpu import Commit, Model, Partial, StreamLimitError
+    from tinyasr_gpu import _models
 except ImportError as exc:  # pragma: no cover
-    raise unittest.SkipTest(f"tinyasr_cuda is not built/installed: {exc}") from exc
+    raise unittest.SkipTest(f"tinyasr_gpu is not built/installed: {exc}") from exc
 
 
 class ManifestTests(unittest.TestCase):
@@ -43,12 +43,12 @@ class ManifestTests(unittest.TestCase):
 
     def test_stream_limit_error_is_exposed(self) -> None:
         self.assertTrue(issubclass(StreamLimitError, ValueError))
-        self.assertGreater(tinyasr_cuda.engine_version(), 0)
+        self.assertGreater(tinyasr_gpu.engine_version(), 0)
 
 
 class DiagnosticsTests(unittest.TestCase):
     def test_cuda_info(self) -> None:
-        info = tinyasr_cuda.cuda_info()
+        info = tinyasr_gpu.cuda_info()
         self.assertIn(info["variant"], {"cpu", "local", "cu12", "cu13"})
         self.assertIsInstance(info["cuda_built"], bool)
         self.assertTrue(info["backend_module"].startswith("_native"))
@@ -57,14 +57,14 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("reason", info)
 
     def test_doctor_json(self) -> None:
-        from tinyasr_cuda import cli
+        from tinyasr_gpu import cli
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = cli.main(["doctor", "--json"])
         self.assertEqual(rc, 0)
         payload = json.loads(out.getvalue())
-        self.assertEqual(payload["backend_module"], tinyasr_cuda._backend.selected_module)
+        self.assertEqual(payload["backend_module"], tinyasr_gpu._backend.selected_module)
 
 
 @unittest.skipUnless(

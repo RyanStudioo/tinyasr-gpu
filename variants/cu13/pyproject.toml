@@ -3,13 +3,13 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "tinyasr-cuda-cu13"
+name = "tinyasr-gpu-cu13"
 version = "0.1.0"
-description = "CUDA 13 backend extension for tinyasr-cuda"
+description = "CUDA 13 backend extension for tinyasr-gpu"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
-    "tinyasr-cuda==0.1.0",
+    "tinyasr-gpu==0.1.0",
 ]
 classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
@@ -19,7 +19,7 @@ classifiers = [
 [tool.maturin]
 manifest-path = "../../bindings/python/Cargo.toml"
 python-source = "python"
-module-name = "tinyasr_cuda._native_cuda13"
+module-name = "tinyasr_gpu._native_cuda13"
 features = ["cu13"]
 strip = true
-exclude = ["python/tinyasr_cuda/.gitkeep"]
+exclude = ["python/tinyasr_gpu/.gitkeep"]

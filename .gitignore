@@ -6,5 +6,5 @@ dist/
 .venv/
 __pycache__/
 *.egg-info/
-python/tinyasr_cuda/_native*.so
-python/tinyasr_cuda/_native*.pyd
+python/tinyasr_gpu/_native*.so
+python/tinyasr_gpu/_native*.pyd

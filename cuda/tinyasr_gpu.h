@@ -1,8 +1,8 @@
 /* CUDA backend for tinyasr's Zipformer2 full-context encoder.
  * Compiled with CUDA 13.0 (sm_120).  All descriptors are plain C structs;
  * weights are uploaded and packed on the GPU at model load. */
-#ifndef TINYASR_CUDA_H
-#define TINYASR_CUDA_H
+#ifndef TINYASR_GPU_H
+#define TINYASR_GPU_H
 
 #include <stddef.h>
 #include <stdint.h>

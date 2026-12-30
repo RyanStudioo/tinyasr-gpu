@@ -1,11 +1,11 @@
 [package]
-name = "tinyasr-cuda-python"
+name = "tinyasr-gpu-python"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 description = "Python bindings for tinyasr (CPU and optional CUDA backend)"
-repository = "https://github.com/RyanStudioo/tinyasr-cuda"
+repository = "https://github.com/RyanStudioo/tinyasr-gpu"
 publish = false
 
 [lib]
@@ -19,7 +19,7 @@ tinyasr = { path = "../.." }
 [features]
 default = []
 cuda = ["tinyasr/cuda"]
-# Module-name variants used by the tinyasr-cuda-cuXX distributions.
+# Module-name variants used by the tinyasr-gpu-cuXX distributions.
 cu12 = ["cuda"]
 cu13 = ["cuda"]
 

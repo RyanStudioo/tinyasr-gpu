@@ -1,6 +1,6 @@
 //! CUDA backend for the Zipformer2 full-context encoder.
 //!
-//! Weight upload and all encoder math live in `cuda/tinyasr_cuda.cu` (CUDA 13.0,
+//! Weight upload and all encoder math live in `cuda/tinyasr_gpu.cu` (CUDA 13.0,
 //! sm_120).  This module only translates loaded model structures into FFI
 //! descriptors and computes the relative positional encodings on the CPU (so
 //! they are bit-identical to the CPU path).

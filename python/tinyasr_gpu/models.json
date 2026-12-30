@@ -1,5 +1,5 @@
 {
-  "base_url": "https://raw.githubusercontent.com/RyanStudioo/tinyasr-cuda/1f739a0/models",
+  "base_url": "https://raw.githubusercontent.com/RyanStudioo/tinyasr-gpu/1f739a0/models",
   "assets": {
     "am": {
       "file": "am.tzf.gz",

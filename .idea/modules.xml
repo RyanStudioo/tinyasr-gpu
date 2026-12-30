@@ -2,9 +2,9 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/tinyasr-cuda.iml" filepath="$PROJECT_DIR$/.idea/tinyasr-cuda.iml" />
-      <module fileurl="file://$PROJECT_DIR$/.idea/tinyasr-cuda-cu12.iml" filepath="$PROJECT_DIR$/.idea/tinyasr-cuda-cu12.iml" />
-      <module fileurl="file://$PROJECT_DIR$/.idea/tinyasr-cuda-cu13.iml" filepath="$PROJECT_DIR$/.idea/tinyasr-cuda-cu13.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/tinyasr-gpu.iml" filepath="$PROJECT_DIR$/.idea/tinyasr-gpu.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/tinyasr-gpu-cu12.iml" filepath="$PROJECT_DIR$/.idea/tinyasr-gpu-cu12.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/tinyasr-gpu-cu13.iml" filepath="$PROJECT_DIR$/.idea/tinyasr-gpu-cu13.iml" />
     </modules>
   </component>
 </project>

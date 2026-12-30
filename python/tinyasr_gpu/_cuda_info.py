@@ -1,4 +1,4 @@
-"""Runtime CUDA / driver diagnostics for the ``tinyasr-cuda`` package."""
+"""Runtime CUDA / driver diagnostics for the ``tinyasr-gpu`` package."""
 
 from __future__ import annotations
 
@@ -180,7 +180,7 @@ def cuda_info() -> dict[str, Any]:
     """Report the selected backend, how it was built, and host GPU/driver status."""
     native = _backend.native
     try:
-        package_version = metadata.version("tinyasr-cuda")
+        package_version = metadata.version("tinyasr-gpu")
     except metadata.PackageNotFoundError:
         package_version = "unknown"
 
@@ -196,8 +196,8 @@ def cuda_info() -> dict[str, Any]:
     if not cuda_built:
         status = "cpu-only"
         reason = (
-            "CPU-only backend installed; install `tinyasr-cuda[cu12]` or "
-            "`tinyasr-cuda[cu13]` for CUDA support"
+            "CPU-only backend installed; install `tinyasr-gpu[cu12]` or "
+            "`tinyasr-gpu[cu13]` for CUDA support"
         )
     elif env_disabled:
         status = "disabled"
@@ -261,8 +261,8 @@ def cuda_info() -> dict[str, Any]:
 
 
 def format_cuda_info(info: dict[str, Any]) -> str:
-    """Format :func:`cuda_info` output for humans (used by `tinyasr-cuda doctor`)."""
-    lines = [f"tinyasr-cuda {info.get('package_version', 'unknown')}"]
+    """Format :func:`cuda_info` output for humans (used by `tinyasr-gpu doctor`)."""
+    lines = [f"tinyasr-gpu {info.get('package_version', 'unknown')}"]
     lines.append(
         f"  backend:      {info.get('variant')} "
         f"(module {info.get('backend_module')}; selected by {info.get('selected_by')})"
