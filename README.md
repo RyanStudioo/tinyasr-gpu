@@ -31,7 +31,8 @@ This repository aims to add CUDA implementation for Nvidia GPU Acceleration, and
   - NVIDIA GPU with compute capability **8.0+ (Ampere or newer)**. Turing (`sm_75`) and older are not supported by the CUDA kernels (they use inline PTX requiring `sm_80`); use the CPU build on those GPUs.
   - CUDA toolkit with `nvcc` and the CUDA runtime (`libcudart`) — no cuBLAS/cuDNN needed — plus a driver that supports that toolkit (`nvidia-smi`'s "CUDA Version" must be ≥ your toolkit version).
   - ~0.9–1 GiB free VRAM: the backend allocates a fixed 768 MiB device arena, uploads expanded int8 weights (~60–100 MiB), and uses a 16 MiB pinned host buffer.
-- For the Python wrapper: the `tinyasr` Python package installed in a virtual environment; the steps below replace its `_native` extension with the ctypes binding from `python_binding/`.
+- For the Python package `tinyasr-cuda`: Rust 1.85+ and `pip install .` (PEP 517 backend auto-detects CPU vs CUDA; see **Python Library** below).
+- For the legacy `tinyasr` ctypes wrapper: the `tinyasr` Python package installed in a virtual environment; `scripts/install_python_backend.sh` replaces its `_native` extension with the ctypes binding from `python_binding/`.
 
 #### 2. Decompress the models
 
@@ -66,9 +67,7 @@ Check the GPU's compute capability and driver:
 nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv
 ```
 
-Pick the matching `TINYASR_CUDA_ARCH` (passed to `nvcc -arch=`):
-
-| Compute capability | `TINYASR_CUDA_ARCH` | Typical GPUs |
+| Compute capability | Target | Typical GPUs |
 |---|---|---|
 | 8.0 | `sm_80` | A100, A30 |
 | 8.6 | `sm_86` | RTX 30xx, A10, A40, RTX A6000 |
@@ -79,19 +78,34 @@ Pick the matching `TINYASR_CUDA_ARCH` (passed to `nvcc -arch=`):
 | 12.0 | `sm_120` | RTX 50xx, RTX PRO Blackwell |
 | ≤ 7.5 | — | CPU build only |
 
-Toolkit notes: CUDA 11.8+/12.x target `sm_80`–`sm_90`; `sm_100`/`sm_120` (Blackwell) require CUDA 12.8+. The repository defaults are CUDA 13.0 (`/usr/local/cuda-13.0`) and `sm_120`.
+Toolkit notes: CUDA 11.8+/12.x target `sm_80`–`sm_90`; `sm_100`/`sm_120` (Blackwell) require CUDA 12.8+.
+
+**Automatic detection is now the default.** `build.rs` inspects the machine and picks the right target automatically:
 
 ```bash
-export CUDA_HOME=/usr/local/cuda-13.0   # toolkit root (default: /usr/local/cuda-13.0)
-export TINYASR_CUDA_ARCH=native         # or sm_80 / sm_86 / sm_87 / sm_89 / sm_90 / sm_100 / sm_120
-# optional: export TINYASR_NVCC=/path/to/nvcc
 cargo build --release --features "c-api cuda"
 ```
 
-- `TINYASR_CUDA_ARCH=native` (CUDA 11.5+) compiles for the GPU(s) present on the build machine and is the easiest choice for local installs. On any GPU other than Blackwell (`sm_120`), set `TINYASR_CUDA_ARCH` explicitly or use `native`; otherwise the build succeeds but kernels fail to launch and the library falls back to the CPU path.
-- To ship one binary for several GPU generations, set `TINYASR_CUDA_ARCHS` to a comma-separated list (for example `TINYASR_CUDA_ARCHS=sm_80,sm_86,sm_89,sm_90,sm_100,sm_120`); `build.rs` emits one `-gencode` per entry and does not need a GPU at build time. `TINYASR_CUDA_ARCH` selects a single arch / `-arch` value as before (`native` targets only the build machine's GPUs).
+- It finds a usable `nvcc` (from `TINYASR_NVCC`, `CUDA_HOME`/`CUDA_PATH`, `PATH`, and common install locations such as `/usr/local/cuda*`), preferring a toolkit new enough for the detected GPU. You no longer need to hard-code `CUDA_HOME=/usr/local/cuda-13.0`.
+- It queries `nvidia-smi` for the compute capability of the visible GPU(s) and compiles for those architectures (`-gencode=arch=compute_XX,code=sm_XX`). On a machine without a visible GPU (CI/container), it builds a portable fatbin covering supported generations (`sm_80,sm_86,sm_87,sm_89,sm_90,sm_100,sm_120` filtered by the toolkit) plus forward-compatible PTX.
+- If a toolkit is too old for the detected GPU, the build fails with a clear message (for example, `sm_120` requires CUDA 12.8+; CUDA 13.0 recommended).
+- The selected plan is printed as a Cargo warning, e.g. `tinyasr: CUDA build: nvcc 13.0 (...), detected GPU archs = sm_120`.
+
+Explicit overrides still work:
+
+```bash
+export TINYASR_CUDA_ARCH=native         # or sm_80 / sm_86 / sm_87 / sm_89 / sm_90 / sm_100 / sm_120
+# or build a fatbin for multiple GPU generations:
+export TINYASR_CUDA_ARCHS=sm_80,sm_86,sm_87,sm_89,sm_90,sm_100,sm_120
+# optional: export TINYASR_NVCC=/path/to/nvcc, TINYASR_CUDA_STATIC=1
+cargo build --release --features "c-api cuda"
+```
+
+- `TINYASR_CUDA_ARCH=native` (CUDA 11.5+) compiles for the GPU(s) present on the build machine.
+- `TINYASR_CUDA_ARCHS` emits one `-gencode` per entry (`sm_XX` or `compute_XX`) and does not need a GPU at build time.
+- `TINYASR_NVIDIA_SMI=/path/to/nvidia-smi` overrides GPU detection.
 - Set `TINYASR_CUDA_STATIC=1` to link `libcudart_static` instead of dynamic `libcudart` (and drop the CUDA rpath), producing a self-contained binary/wheel that only needs the host NVIDIA driver at runtime.
-- With dynamic linking, at runtime the NVIDIA driver and `libcudart` are needed (the rpath is baked from `CUDA_HOME`; `nvcc` is build-time only).
+- With dynamic linking, at runtime the NVIDIA driver and `libcudart` are needed (the rpath is baked from the detected toolkit library directory; `nvcc` is build-time only).
 - The CUDA backend requires the `std` feature, is Unix-oriented (the build script uses `ar`, rpath), uses the current CUDA device (GPU 0 by default) on the default stream, and assumes GPU encodes on one `Models` instance are serialized by the caller (avoid concurrent GPU transcriptions sharing the same instance).
 - If CUDA initialization, weight upload or an encode fails, the library falls back to the CPU path. Set `TINYASR_CUDA=0` to force CPU. See `CUDA.md` for developer notes and benchmarks.
 
@@ -111,9 +125,10 @@ The test compares the GPU encoder against the CPU reference on a deterministic f
 - **Python wrapper:** the install script builds with CUDA and replaces the package's `_native` extension with the ctypes binding:
 
   ```bash
-  CUDA_HOME=/usr/local/cuda-13.0 TINYASR_CUDA_ARCH=native \
-    scripts/install_python_backend.sh .venv/bin/python
+  scripts/install_python_backend.sh .venv/bin/python
   ```
+
+  The script now auto-detects the GPU/toolkit and builds with CUDA only when supported; set `TINYASR_BUILD_CUDA=0` for CPU-only or `TINYASR_NVCC`/`CUDA_HOME` to pick a toolkit explicitly.
 
   For a CPU-only Python install:
 
@@ -131,23 +146,28 @@ The test compares the GPU encoder against the CPU reference on a deterministic f
 
 | Environment variable | Effect |
 |---|---|
-| `TINYASR_CUDA=0` | Force the CPU path (even in CUDA builds) |
+| `TINYASR_CUDA=0` | Force the CPU path (even in CUDA builds); also disables CUDA during automatic Python builds |
+| `TINYASR_BUILD_CUDA` | Build-time Python installer override: `auto` (default), `0` CPU-only, `1` force CUDA (portable fatbin if no GPU is visible) |
 | `TINYASR_CUDA_DEBUG=1` | Print CUDA init / upload / encode errors to stderr |
+| `TINYASR_NVIDIA_SMI` | Override the `nvidia-smi` executable used for GPU auto-detection |
 | `TINYASR_PROFILE=1` | Print coarse phase timers (`gpu_encode`, `cpu_encode`, …) when models are freed |
 | `TINYASR_CUDA_PROFILE=1` | Print per-encode GPU phase timings |
 | `TINYASR_NATIVE_LIB` | Explicit path to `libtinyasr.so` for the legacy ctypes Python binding |
 | `TINYASR_TEST_MODEL` | `.tzf` path used by `gpu_matches_cpu` |
-| `TINYASR_CUDA_ARCHS` | Comma-separated CUDA arches for a fatbin build (e.g. `sm_80,sm_89,sm_120`) |
-| `TINYASR_CUDA_STATIC` | `1` links `libcudart_static` (self-contained binary/wheel) |
+| `TINYASR_CUDA_ARCH` | Single target passed to `nvcc -arch=` (e.g. `sm_89`, `native`); overrides auto-detection |
+| `TINYASR_CUDA_ARCHS` | Comma-separated CUDA arches for a fatbin build (e.g. `sm_80,sm_89,sm_120`); overrides auto-detection |
+| `TINYASR_NVCC` | Explicit path to `nvcc`; overrides toolkit discovery |
+| `TINYASR_CUDA_STATIC` | `1` links `libcudart_static` (self-contained binary/wheel); Python builds default to `1` |
 
 | Problem | Fix |
 |---|---|
-| `nvcc not found at /usr/local/cuda-13.0/bin/nvcc` | Set `CUDA_HOME` (and/or `TINYASR_NVCC`) to your toolkit |
+| `CUDA feature enabled but no usable nvcc found` | Install the CUDA toolkit, or set `CUDA_HOME` / `TINYASR_NVCC` to its location |
+| `no installed nvcc supports the requested CUDA architecture(s)` | Upgrade the toolkit (CUDA 12.8+ for Blackwell `sm_120`, CUDA 13.0 recommended) or pass the matching `TINYASR_CUDA_ARCH` |
 | `nvcc` fails with PTX / target-architecture errors | Target is below `sm_80`; use an Ampere+ GPU or the CPU-only build |
 | `nvcc` crashes with "Segmentation fault" | Compiler temp space ran out (e.g. `/tmp` on a full tmpfs); point `TMPDIR` at a disk with free space |
 | Test prints "skipping gpu encoder test" | `TINYASR_TEST_MODEL` is unset or the file is missing (use an uncompressed `.tzf`) |
 | `CUDA encoder did not initialize` | GPU init/upload failed: check `TINYASR_CUDA_DEBUG=1`, driver version, and free VRAM (~1 GiB) |
-| Build/run succeeds but `gpu_encode` is unused | Arch mismatch (rebuild with `TINYASR_CUDA_ARCH=native` or the GPU's arch), `TINYASR_CUDA=0`, a Zapformer model, or a pre-Ampere GPU |
+| Build/run succeeds but `gpu_encode` is unused | Arch mismatch (wheel/binary built for another GPU; rebuild or use `TINYASR_CUDA_ARCH=native`), `TINYASR_CUDA=0`, a Zapformer model, or a pre-Ampere GPU |
 | Python: `libtinyasr.so not found` | Copy the library into the package as shown or set `TINYASR_NATIVE_LIB` |
 
 ### Python Library
@@ -159,29 +179,41 @@ The repository builds a PyO3 + maturin Python package, `tinyasr-cuda` (import na
 - Models are downloaded from the pinned URLs in `python/tinyasr_cuda/models.json`, verified by size + SHA-256, and cached (default under the platform user cache directory). Local `.tzf`/`.tzf.gz` and `.onnx`/`.onnx.gz` files can be passed instead; `offline=True` disables downloads.
 - `Model(..., cuda=True)` uses the CUDA full-context encoder when the wheel was built with `--features cuda` and a supported GPU is present (`Ampere+`, ~1 GiB free VRAM); otherwise it falls back to CPU (`model.cuda_active` reports which path is active). `cuda=False` and `TINYASR_CUDA=0` force CPU.
 
-Build locally (CPU wheel):
+**Automatic Python install (no flags needed):** `pip install .` / `uv build` now run a small PEP 517 detection backend (`_tinyasr_build.py`) before calling maturin:
+
+- On a machine with an NVIDIA GPU (`compute capability >= 8.0`) and a compatible `nvcc`, it automatically enables the `cuda` feature, targets the detected GPU(s), and links `libcudart_static` so the resulting wheel only needs the host driver.
+- On a machine without a supported GPU/toolkit (or on macOS) it builds the CPU-only wheel automatically.
+- It prints the decision, e.g. `[tinyasr] CUDA build: enabled (GPU: sm_120; nvcc 13.0 at /usr/local/cuda-13.0/bin/nvcc; archs: sm_120)`.
 
 ```bash
-uvx maturin build --release --out dist
+pip install .                     # auto: CPU or CUDA matching this machine
+TINYASR_BUILD_CUDA=0 pip install .  # force CPU-only wheel
 ```
 
-Build with CUDA (this machine):
+Build locally with maturin directly (still supported; direct `maturin` builds CPU unless `--features cuda` is passed, and `build.rs` then auto-detects the CUDA target):
 
 ```bash
-CUDA_HOME=/usr/local/cuda-13.0 TINYASR_CUDA_ARCH=native TINYASR_CUDA_STATIC=1 \
-  uvx maturin build --release --features cuda --out dist
+uvx maturin build --release --out dist                        # CPU wheel
+uvx maturin build --release --features cuda --out dist        # CUDA wheel for detected GPU/toolkit
 ```
 
-Build a portable multi-arch CUDA wheel (no GPU needed at build time):
+Build a portable multi-arch CUDA wheel without a GPU at build time (CI/release):
 
 ```bash
-CUDA_HOME=/usr/local/cuda-13.0 \
-TINYASR_CUDA_ARCHS=sm_80,sm_86,sm_89,sm_90,sm_100,sm_120 \
+TINYASR_BUILD_CUDA=1 \
+TINYASR_CUDA_ARCHS=sm_80,sm_86,sm_87,sm_89,sm_90,sm_100,sm_120 \
+TINYASR_CUDA_STATIC=1 \
+uv build --wheel
+# or with maturin:
+CUDA_HOME=/path/to/cuda \
+TINYASR_CUDA_ARCHS=sm_80,sm_86,sm_87,sm_89,sm_90,sm_100,sm_120 \
 TINYASR_CUDA_STATIC=1 \
   uvx maturin build --release --features cuda --out dist
 ```
 
 For development, `uvx maturin develop --release` (or `--features cuda` with the CUDA env vars above) installs the extension into the active virtual environment. Install a built wheel with `pip install dist/tinyasr_cuda-*.whl`.
+
+Build-time environment overrides: `TINYASR_BUILD_CUDA=auto|0|1`, `TINYASR_CUDA=0`, `TINYASR_NVCC`, `CUDA_HOME`/`CUDA_PATH`, `TINYASR_CUDA_ARCH`, `TINYASR_CUDA_ARCHS`, `TINYASR_CUDA_STATIC`, `TINYASR_NVIDIA_SMI`.
 
 Python usage:
 

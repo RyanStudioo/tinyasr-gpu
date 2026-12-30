@@ -20,17 +20,17 @@ CPU (C library + headers):
 cargo build --release --features c-api
 ```
 
-CUDA (defaults `CUDA_HOME=/usr/local/cuda-13.0`, arch `sm_120`):
+CUDA (auto-detects GPU arch and a compatible `nvcc` via `nvidia-smi`/`nvcc --list-gpu-arch`):
 ```bash
-CUDA_HOME=/usr/local/cuda-13.0 TINYASR_CUDA_ARCH=native \
-  cargo build --release --features "c-api cuda"
+cargo build --release --features "c-api cuda"
 ```
-- Set `TINYASR_CUDA_ARCH`/`TINYASR_CUDA_ARCHS` for non-Blackwell GPUs; kernels require compute capability 8.0+. An arch mismatch builds but falls back to CPU at runtime. Use `TINYASR_CUDA_STATIC=1` for self-contained wheels/binaries. Debug with `TINYASR_CUDA_DEBUG=1`; force CPU with `TINYASR_CUDA=0`. See `README.md` §4–7 and `CUDA.md`.
+- `build.rs` auto-discovers `nvcc` (newest compatible; `TINYASR_NVCC` pins the executable, `CUDA_HOME`/`CUDA_PATH` are searched alongside `PATH` and `/usr/local/cuda*`), targets visible GPU(s), and builds a portable fatbin (`sm_80+` + PTX) when no GPU is visible. Kernels require compute capability 8.0+. Explicit `TINYASR_CUDA_ARCH`/`TINYASR_CUDA_ARCHS` still override detection. Use `TINYASR_CUDA_STATIC=1` for self-contained wheels/binaries. Debug with `TINYASR_CUDA_DEBUG=1`; force CPU with `TINYASR_CUDA=0`. See `README.md` §4–7 and `CUDA.md`.
 
-Python extension/wheel:
+Python extension/wheel (PEP 517 backend `_tinyasr_build.py` auto-detects CUDA on install; `TINYASR_BUILD_CUDA=0|1` overrides):
 ```bash
 uvx maturin develop --release                  # CPU
-uvx maturin develop --release --features cuda  # CUDA; pass the CUDA env vars above
+pip install .                                  # auto: CPU or CUDA for this machine
+uvx maturin develop --release --features cuda  # explicit CUDA build
 uvx maturin build --release --out dist         # add --features cuda for CUDA wheel
 ```
 

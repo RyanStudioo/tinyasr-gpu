@@ -13,9 +13,16 @@ case "$PY" in
   /*) ;;
   *) if command -v "$PY" >/dev/null 2>&1; then PY="$(command -v "$PY")"; else PY="$CALLER_DIR/$PY"; fi ;;
 esac
-export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.0}"
-export TINYASR_NVCC="${TINYASR_NVCC:-$CUDA_HOME/bin/nvcc}"
-cargo build --release --features "c-api cuda"
+# Auto-detect a supported NVIDIA GPU/toolkit (same logic as the PEP 517 backend).
+FEATURES="c-api"
+if "$PY" "$(pwd)/_tinyasr_build.py" --detect; then
+  FEATURES="c-api cuda"
+else
+  status=$?
+  # 1 = CUDA not available (CPU build); 2 = explicit configuration/detection error.
+  if [ "$status" -ne 1 ]; then exit "$status"; fi
+fi
+cargo build --release --features "$FEATURES"
 SP="$("$PY" -c 'import tinyasr, pathlib; print(pathlib.Path(tinyasr.__file__).resolve().parent)')"
 cp target/release/libtinyasr.so "$SP/libtinyasr.so"
 if [ -f "$SP/_native.abi3.so" ] && [ ! -f "$SP/_native.abi3.so.disabled" ]; then
