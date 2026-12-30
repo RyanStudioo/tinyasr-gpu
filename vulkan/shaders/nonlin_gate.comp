@@ -1,0 +1,16 @@
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 z, 1 xs
+layout(set = 0, binding = 0) buffer BZ { float z[]; };
+layout(set = 0, binding = 1) buffer BX { float xs[]; };
+
+void main() {
+    int t = pc.v[0], hid = pc.v[1];
+    int n = int(t) * int(hid);
+    int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= n) return;
+    int i = idx / hid;
+    int c = int(idx - i * hid);
+    int base = i * int(3 * hid);
+    xs[idx] = z[base + hid + c] * d_tanh(z[base + c]);
+}

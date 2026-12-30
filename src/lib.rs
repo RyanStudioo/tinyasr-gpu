@@ -46,6 +46,12 @@ mod compat;
 mod context;
 #[cfg(all(feature = "std", feature = "cuda"))]
 mod cuda;
+#[cfg(all(feature = "std", feature = "vulkan"))]
+mod vulkan;
+#[cfg(all(feature = "std", feature = "cuda"))]
+pub(crate) use cuda as gpu;
+#[cfg(all(feature = "std", not(feature = "cuda"), feature = "vulkan"))]
+pub(crate) use vulkan as gpu;
 
 /// Optional coarse phase timers (`TINYASR_PROFILE=1`): printed when the models are freed.
 #[cfg(feature = "std")]
@@ -169,6 +175,11 @@ pub fn version() -> u32 {
 /// Whether this build includes the CUDA full-context encoder.
 pub fn cuda_built() -> bool {
     cfg!(all(feature = "std", feature = "cuda"))
+}
+
+/// Whether this build includes the experimental Vulkan full-context encoder.
+pub fn vulkan_built() -> bool {
+    cfg!(all(feature = "std", feature = "vulkan"))
 }
 
 /// CUDA toolkit version (`major.minor`) used to compile the CUDA kernels, if built with CUDA.

@@ -1,0 +1,45 @@
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// bindings: 0 aq (i32), 1 as (f32), 2 wq (i32), 3 ws (f32),
+//           4 bias, 5 residual, 6 orig, 7 bypass, 8 out
+layout(set = 0, binding = 0) buffer BAQ { int aq[]; };
+layout(set = 0, binding = 1) buffer BAS { float as_[]; };
+layout(set = 0, binding = 2) buffer BWQ { int wq[]; };
+layout(set = 0, binding = 3) buffer BWS { float ws[]; };
+layout(set = 0, binding = 4) buffer BBias { float bias[]; };
+layout(set = 0, binding = 5) buffer BRes { float residual[]; };
+layout(set = 0, binding = 6) buffer BOrig { float orig[]; };
+layout(set = 0, binding = 7) buffer BBypass { float bypass[]; };
+layout(set = 0, binding = 8) buffer BOut { float out_[]; };
+
+void main() {
+    int col = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    int m = pc.v[0], n = pc.v[1], k = pc.v[2], g = pc.v[3], ng = pc.v[4];
+    int has_bias = pc.v[5], act = pc.v[6], has_res = pc.v[7], has_bypass = pc.v[8];
+    if (col >= n || row >= m) return;
+    float facc = 0.0;
+    int abase = row * k;
+    int wbase = col * k;
+    for (int c = 0; c < ng; ++c) {
+        int d = 0;
+        int ao = abase + c * g;
+        int wo = wbase + c * g;
+        for (int i = 0; i < g; ++i) {
+            d += aq[ao + i] * wq[wo + i];
+        }
+        float sa = as_[c * m + row];
+        float sw = ws[c * n + col];
+        facc = fma(float(d), sa * sw, facc);
+    }
+    float v = facc;
+    if (has_bias != 0) v += bias[col];
+    v = act_apply(act, v);
+    int oi = row * n + col;
+    if (has_res != 0) v = residual[oi] + v;
+    if (has_bypass != 0) {
+        float o = orig[oi];
+        v = o + (v - o) * bypass[col];
+    }
+    out_[oi] = v;
+}

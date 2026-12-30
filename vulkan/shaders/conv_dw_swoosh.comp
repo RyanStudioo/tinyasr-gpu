@@ -1,0 +1,36 @@
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 pad, 1 causal_w, 2 causal_b, 3 chunk_w, 4 chunk_b, 5 scale, 6 out
+layout(set = 0, binding = 0) buffer BP { float pad[]; };
+layout(set = 0, binding = 1) buffer BCW { float causal_w[]; };
+layout(set = 0, binding = 2) buffer BCB { float causal_b[]; };
+layout(set = 0, binding = 3) buffer BKW { float chunk_w[]; };
+layout(set = 0, binding = 4) buffer BKB { float chunk_b[]; };
+layout(set = 0, binding = 5) buffer BSC { float scale[]; };
+layout(set = 0, binding = 6) buffer BO { float out_[]; };
+
+void main() {
+    int t = pc.v[0], d = pc.v[1], kernel = pc.v[2], lp = pc.v[3];
+    int n = int(t) * int(d);
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= n) return;
+    int r = int(i / d);
+    int c = int(i - int(r) * d);
+    int halfk = lp + 1;
+    float a = causal_b[c];
+    for (int u = 0; u < halfk; ++u) {
+        a += causal_w[u * d + c] * pad[(r + u) * d + c];
+    }
+    float b = chunk_b[c];
+    int u0 = lp > r ? lp - r : 0;
+    int u1 = kernel < (t + lp - r) ? kernel : (t + lp - r);
+    for (int u = u0; u < u1; ++u) {
+        b += chunk_w[u * d + c] * pad[(r + u) * d + c];
+    }
+    int l = (t < kernel) ? r : (r < kernel ? r : -1);
+    int rr = (t < kernel) ? (kernel - t + r) : (r >= t - kernel ? r - (t - kernel) : -1);
+    float factor = 1.0;
+    if (l >= 0) factor += scale[l * d + c];
+    if (rr >= 0) factor += scale[(kernel + rr) * d + c];
+    out_[i] = d_swoosh_r(a + b * factor);
+}

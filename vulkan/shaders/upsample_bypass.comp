@@ -1,0 +1,19 @@
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 orig, 1 y, 2 combine, 3 out
+layout(set = 0, binding = 0) buffer BO0 { float orig[]; };
+layout(set = 0, binding = 1) buffer BY { float y[]; };
+layout(set = 0, binding = 2) buffer BC { float combine[]; };
+layout(set = 0, binding = 3) buffer BO { float out_[]; };
+
+void main() {
+    int t = pc.v[0], d = pc.v[1], ds = pc.v[2];
+    int n = int(t) * int(d);
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= n) return;
+    int r = int(i / d);
+    int c = int(i - int(r) * d);
+    float o = orig[i];
+    float yn = y[int(r / ds) * d + c];
+    out_[i] = o + (yn - o) * combine[c];
+}

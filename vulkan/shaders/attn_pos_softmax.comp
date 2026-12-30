@@ -1,0 +1,61 @@
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 wts, 1 y, 2 p
+layout(set = 0, binding = 0) buffer BW { float wts[]; };
+layout(set = 0, binding = 1) buffer BY { float y[]; };
+layout(set = 0, binding = 2) buffer BP { float p[]; };
+
+shared float sh[128];
+
+void main() {
+    int wstride = pc.v[0], qdim = pc.v[1], heads = pc.v[2], pd = pc.v[3];
+    int t = pc.v[4], tk = pc.v[5], wpad = pc.v[6];
+    int rowid = int(gl_WorkGroupID.x);
+    int tid = int(gl_LocalInvocationID.x);
+    int h = rowid / t;
+    int i = rowid - h * t;
+    int rowbase = int(rowid) * int(wpad);
+    int ybase = int(i) * int(wstride);
+    int pqbase = ybase + int(2 * qdim + h * pd);
+
+    float lmax = -3.402823466e+38;
+    for (int j = tid; j < tk; j += 128) {
+        float v = wts[rowbase + j];
+        int n = t - 1 - i + j;
+        int pbase = int(n) * int(heads * pd) + int(h * pd);
+        for (int c = 0; c < pd; ++c) {
+            v = fma(y[pqbase + c], p[pbase + c], v);
+        }
+        wts[rowbase + j] = v;
+        if (v > lmax) lmax = v;
+    }
+    barrier();
+    sh[tid] = lmax;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st) {
+            float o = sh[tid + st];
+            if (o > sh[tid]) sh[tid] = o;
+        }
+        barrier();
+    }
+    float maxv = sh[0];
+    barrier();
+    float sum = 0.0;
+    for (int j = tid; j < tk; j += 128) {
+        float e = d_fexp(wts[rowbase + j] - maxv);
+        wts[rowbase + j] = e;
+        sum += e;
+    }
+    barrier();
+    sh[tid] = sum;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        barrier();
+    }
+    float inv = 1.0 / sh[0];
+    for (int j = tid; j < tk; j += 128) {
+        wts[rowbase + j] *= inv;
+    }
+}

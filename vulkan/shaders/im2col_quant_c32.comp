@@ -1,0 +1,46 @@
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 x (f32), 1 q (i32), 2 s (f32)
+layout(set = 0, binding = 0) buffer BX { float x[]; };
+layout(set = 0, binding = 1) buffer BQ { int q[]; };
+layout(set = 0, binding = 2) buffer BS { float s[]; };
+
+shared float sh[32];
+
+void main() {
+    int t = pc.v[0], f = pc.v[1], st = pc.v[2], sf = pc.v[3];
+    int fp = pc.v[4], fo = pc.v[5], rows = pc.v[7];
+    int lane = int(gl_LocalInvocationID.x);
+    int row = int(gl_WorkGroupID.x);
+    if (row >= rows) return;
+    int i = row / fo;
+    int j = row - i * fo;
+    float vals[9];
+    float mx = 0.0;
+    for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 3; ++b) {
+            int tt = i * st + a;
+            int ff = j * sf + b - fp;
+            float v = (tt < t && ff >= 0 && ff < f) ? x[(tt * f + ff) * 32 + lane] : 0.0;
+            vals[a * 3 + b] = v;
+            float av = abs(v);
+            if (av > mx) mx = av;
+        }
+    }
+    sh[lane] = mx;
+    barrier();
+    for (int off = 16; off > 0; off >>= 1) {
+        if (lane < off) {
+            float o = sh[lane + off];
+            if (o > sh[lane]) sh[lane] = o;
+        }
+        barrier();
+    }
+    float maxv = sh[0];
+    float inv = maxv > 0.0 ? 127.0 / maxv : 0.0;
+    int base = row * 288 + lane;
+    for (int k = 0; k < 9; ++k) {
+        q[base + k * 32] = quant_round(vals[k] * inv);
+    }
+    if (lane == 0) s[row] = maxv / 127.0;
+}

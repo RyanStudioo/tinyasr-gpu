@@ -1,0 +1,26 @@
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// bindings: 0 A, 1 B, 2 C, 3 mul
+layout(set = 0, binding = 0) buffer BA { float A[]; };
+layout(set = 0, binding = 1) buffer BB { float B[]; };
+layout(set = 0, binding = 2) buffer BC { float C[]; };
+layout(set = 0, binding = 3) buffer BMul { float mul[]; };
+
+void main() {
+    int col = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    int h = int(gl_GlobalInvocationID.z);
+    int lda = pc.v[0], ldb = pc.v[1], boff = pc.v[2], ldc = pc.v[3], coff = pc.v[4];
+    int m = pc.v[5], n = pc.v[6], k = pc.v[7];
+    int abatch_off = pc.v[8], bbatch_off = pc.v[9], cbatch_off = pc.v[10];
+    int mul_stride = pc.v[11], mul_off = pc.v[12], has_mul = pc.v[13], batch = pc.v[14];
+    if (col >= n || row >= m || h >= batch) return;
+    int abase = h * abatch_off + row * lda;
+    int bcol = boff + h * bbatch_off + col;
+    float acc = 0.0;
+    for (int kk = 0; kk < k; ++kk) {
+        acc = fma(A[abase + kk], B[kk * ldb + bcol], acc);
+    }
+    if (has_mul != 0) acc *= mul[row * mul_stride + mul_off + col];
+    C[row * ldc + coff + h * cbatch_off + col] = acc;
+}

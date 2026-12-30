@@ -1,0 +1,32 @@
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 rows, 1 dw_w, 2 dw_b, 3 out
+layout(set = 0, binding = 0) buffer BR { float rows[]; };
+layout(set = 0, binding = 1) buffer BW { float dw_w[]; };
+layout(set = 0, binding = 2) buffer BB { float dw_b[]; };
+layout(set = 0, binding = 3) buffer BO { float out_[]; };
+
+void main() {
+    int t = pc.v[0];
+    int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= t * 128) return;
+    int i = idx / 128;
+    int c = idx - i * 128;
+    float acc[19];
+    for (int f = 0; f < 19; ++f) acc[f] = dw_b[c];
+    for (int dt = 0; dt < 7; ++dt) {
+        float w7[7];
+        for (int df = 0; df < 7; ++df) w7[df] = dw_w[(dt * 7 + df) * 128 + c];
+        for (int f = 0; f < 19; ++f) {
+            float a = acc[f];
+            for (int df = 0; df < 7; ++df) {
+                int ff = f + df - 3;
+                if (ff >= 0 && ff < 19) {
+                    a = fma(w7[df], rows[((i + dt) * 19 + ff) * 128 + c], a);
+                }
+            }
+            acc[f] = a;
+        }
+    }
+    for (int f = 0; f < 19; ++f) out_[(i * 19 + f) * 128 + c] = acc[f];
+}

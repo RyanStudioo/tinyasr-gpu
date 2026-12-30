@@ -1,0 +1,30 @@
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// bindings: 0 A, 1 B, 2 bias, 3 residual, 4 C
+layout(set = 0, binding = 0) buffer BA { float A[]; };
+layout(set = 0, binding = 1) buffer BB { float B[]; };
+layout(set = 0, binding = 2) buffer BBias { float bias[]; };
+layout(set = 0, binding = 3) buffer BRes { float residual[]; };
+layout(set = 0, binding = 4) buffer BC { float C[]; };
+
+void main() {
+    int col = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    int h = int(gl_GlobalInvocationID.z);
+    int lda = pc.v[0], aoff = pc.v[1], ldb = pc.v[2], boff = pc.v[3];
+    int ldc = pc.v[4], coff = pc.v[5], m = pc.v[6], n = pc.v[7], k = pc.v[8];
+    int batch = pc.v[9], abatch_off = pc.v[10], bbatch_off = pc.v[11];
+    int c_batch_stride = pc.v[12];
+    int has_bias = pc.v[13], act = pc.v[14], has_res = pc.v[15];
+    if (col >= n || row >= m || h >= batch) return;
+    int abase = h * abatch_off + row * lda + aoff;
+    int bbase = h * bbatch_off + col * ldb + boff;
+    float acc = has_bias != 0 ? bias[col] : 0.0;
+    for (int kk = 0; kk < k; ++kk) {
+        acc = fma(A[abase + kk], B[bbase + kk], acc);
+    }
+    acc = act_apply(act, acc);
+    int oi = row * ldc + coff + col;
+    if (has_res != 0) acc = residual[oi] + acc;
+    C[h * c_batch_stride + oi] = acc;
+}

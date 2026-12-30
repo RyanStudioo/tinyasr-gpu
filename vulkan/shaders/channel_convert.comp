@@ -1,0 +1,16 @@
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 dst, 1 src
+layout(set = 0, binding = 0) buffer BD { float dst[]; };
+layout(set = 0, binding = 1) buffer BS { float src[]; };
+
+void main() {
+    int rows = pc.v[0], cd = pc.v[1], dim = pc.v[2];
+    int n = int(rows) * int(dim);
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= n) return;
+    int r = int(i / dim);
+    int c = int(i - int(r) * dim);
+    int m = cd < dim ? cd : dim;
+    dst[i] = c < m ? src[int(r) * cd + c] : 0.0;
+}

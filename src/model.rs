@@ -1394,8 +1394,8 @@ pub struct Model {
     lstm: Option<Lstm>,
     dur: Option<Linear>, // TDT duration head (durations 0..n-1) on the joiner hidden; None = RNN-T
     pub(crate) pos_dim: usize,
-    #[cfg(all(feature = "std", feature = "cuda"))]
-    pub(crate) gpu: Option<crate::cuda::GpuEncoder>,
+    #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
+    pub(crate) gpu: Option<crate::gpu::GpuEncoder>,
     #[cfg(feature = "std")]
     dec_cache: std::sync::Mutex<DecCache>,
     pub left: usize,
@@ -1860,19 +1860,19 @@ impl Model {
             langs,
             vad_on,
             vad_off,
-            #[cfg(all(feature = "std", feature = "cuda"))]
+            #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
             gpu: None,
             #[cfg(feature = "std")]
             dec_cache: std::sync::Mutex::new(DecCache::new()),
         };
-        #[cfg(all(feature = "std", feature = "cuda"))]
+        #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
         {
             let _ = cuda;
             if cuda {
-                model.gpu = crate::cuda::GpuEncoder::new(&model);
+                model.gpu = crate::gpu::GpuEncoder::new(&model);
             }
         }
-        #[cfg(not(all(feature = "std", feature = "cuda")))]
+        #[cfg(not(all(feature = "std", any(feature = "cuda", feature = "vulkan"))))]
         let _ = cuda;
         Ok(model)
     }
@@ -1880,18 +1880,18 @@ impl Model {
     /// Enable or disable (and free) the CUDA full-context encoder. No-op without the `cuda` feature.
     /// Enabling again re-initializes it unless `TINYASR_CUDA=0` or initialization fails.
     pub(crate) fn set_cuda(&mut self, enabled: bool) {
-        #[cfg(all(feature = "std", feature = "cuda"))]
+        #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
         {
             if enabled {
                 if self.gpu.is_none() {
-                    let gpu = crate::cuda::GpuEncoder::new(self);
+                    let gpu = crate::gpu::GpuEncoder::new(self);
                     self.gpu = gpu;
                 }
             } else {
                 self.gpu = None;
             }
         }
-        #[cfg(not(all(feature = "std", feature = "cuda")))]
+        #[cfg(not(all(feature = "std", any(feature = "cuda", feature = "vulkan"))))]
         let _ = enabled;
     }
 
@@ -1945,7 +1945,7 @@ impl Model {
 
     /// Full-context encoder output (frames at 25 Hz x 512) for fbank features (t x 80).
     pub fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
-        #[cfg(all(feature = "std", feature = "cuda"))]
+        #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
         if let Some(gpu) = &self.gpu {
             #[cfg(feature = "std")]
             let _p = crate::prof::Timer::start(0);
@@ -2777,7 +2777,7 @@ impl Model {
                 Fbank::new().frames(audio, 0, t)
             }
         };
-        #[cfg(all(feature = "std", feature = "cuda"))]
+        #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
         if let Some(gpu) = &self.gpu {
             #[cfg(feature = "std")]
             let _p = crate::prof::Timer::start(0);
@@ -2789,7 +2789,7 @@ impl Model {
     }
 
     pub(crate) fn has_gpu(&self) -> bool {
-        #[cfg(all(feature = "std", feature = "cuda"))]
+        #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
         if self.gpu.is_some() {
             return true;
         }
@@ -2797,7 +2797,7 @@ impl Model {
     }
 
     pub(crate) fn encode_audio_ready(&self) -> bool {
-        #[cfg(all(feature = "std", feature = "cuda"))]
+        #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
         if let Some(gpu) = &self.gpu {
             return gpu.ready();
         }
@@ -2805,7 +2805,7 @@ impl Model {
     }
 
     pub(crate) fn encode_audio_finish(&self) -> Option<(Vec<f32>, usize)> {
-        #[cfg(all(feature = "std", feature = "cuda"))]
+        #[cfg(all(feature = "std", any(feature = "cuda", feature = "vulkan")))]
         if let Some(gpu) = &self.gpu {
             #[cfg(feature = "std")]
             let _p = crate::prof::Timer::start(0);
@@ -3181,7 +3181,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "vulkan")))]
 mod cuda_tests {
     use super::*;
 
@@ -3230,7 +3230,7 @@ mod cuda_tests {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "vulkan")))]
 mod cuda_profile_tests {
     use super::*;
     #[test]

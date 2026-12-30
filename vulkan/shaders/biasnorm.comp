@@ -1,0 +1,44 @@
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 x, 1 bias, 2 aux1 (orig or lang), 3 aux2 (bypass), 4 out
+layout(set = 0, binding = 0) buffer BX { float x[]; };
+layout(set = 0, binding = 1) buffer BB { float bias[]; };
+layout(set = 0, binding = 2) buffer B1 { float aux1[]; };
+layout(set = 0, binding = 3) buffer B2 { float aux2[]; };
+layout(set = 0, binding = 4) buffer BO { float out_[]; };
+
+shared float sh[128];
+
+void main() {
+    int rows = pc.v[0], d = pc.v[1];
+    float scale = intBitsToFloat(pc.v[2]);
+    int mode = pc.v[3];
+    int r = int(gl_WorkGroupID.x);
+    int tid = int(gl_LocalInvocationID.x);
+    if (r >= rows) return;
+    int base = int(r) * int(d);
+    float sum = 0.0;
+    for (int c = tid; c < d; c += 128) {
+        float diff = x[base + c] - bias[c];
+        sum += diff * diff;
+    }
+    sh[tid] = sum;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        barrier();
+    }
+    float ms = sh[0] * (1.0 / float(d));
+    float s = scale / sqrt(ms);
+    for (int c = tid; c < d; c += 128) {
+        float nv = x[base + c] * s;
+        if (mode == 0) {
+            out_[base + c] = nv;
+        } else if (mode == 1) {
+            float o = aux1[base + c];
+            out_[base + c] = o + (nv - o) * aux2[c];
+        } else {
+            out_[base + c] = nv + aux1[c];
+        }
+    }
+}

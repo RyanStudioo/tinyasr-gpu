@@ -1,0 +1,38 @@
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 a (f32), 1 q (i32), 2 s (f32)
+layout(set = 0, binding = 0) buffer BA { float a[]; };
+layout(set = 0, binding = 1) buffer BQ { int q[]; };
+layout(set = 0, binding = 2) buffer BS { float s[]; };
+
+shared float sh[128];
+
+void main() {
+    int m = pc.v[0], k = pc.v[1], g = pc.v[2], ng = pc.v[3];
+    int tid = int(gl_LocalInvocationID.x);
+    int gi = int(gl_WorkGroupID.x);
+    if (gi >= m * ng) return;
+    int row = gi / ng;
+    int c = gi - row * ng;
+    int base = row * k + c * g;
+    float mx = 0.0;
+    for (int j = tid; j < g; j += 128) {
+        float av = abs(a[base + j]);
+        if (av > mx) mx = av;
+    }
+    sh[tid] = mx;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st) {
+            float o = sh[tid + st];
+            if (o > sh[tid]) sh[tid] = o;
+        }
+        barrier();
+    }
+    mx = sh[0];
+    float inv = mx > 0.0 ? 127.0 / mx : 0.0;
+    for (int j = tid; j < g; j += 128) {
+        q[base + j] = quant_round(a[base + j] * inv);
+    }
+    if (tid == 0) s[c * m + row] = mx / 127.0;
+}
