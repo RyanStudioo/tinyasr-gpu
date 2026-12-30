@@ -91,9 +91,12 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     let (n, k) = (b.n, b.k);
     assert!(a.len() >= m * k);
     let mut out = crate::pool::any(m * n); // every value is written
-    if m == 1 && matvec_eligible(b) {
-        matvec::<true>(&a[..k], b, bias, &mut out[..n]);
-        return out;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if m == 1 && matvec_eligible(b) {
+            matvec::<true>(&a[..k], b, bias, &mut out[..n]);
+            return out;
+        }
     }
     gemm_rows(&a[..m * k], b, bias, &mut out);
     out
@@ -102,9 +105,12 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
 /// `gemm` into out (m x n, written whole).
 pub fn gemm_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     assert!(a.len() >= m * b.k && out.len() == m * b.n);
-    if m == 1 && matvec_eligible(b) {
-        matvec::<false>(&a[..b.k], b, bias, &mut out[..b.n]);
-        return;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if m == 1 && matvec_eligible(b) {
+            matvec::<false>(&a[..b.k], b, bias, &mut out[..b.n]);
+            return;
+        }
     }
     gemm_rows(&a[..m * b.k], b, bias, out);
 }
@@ -143,17 +149,10 @@ fn matvec<const FMA: bool>(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mu
     unsafe { x86::matvec_avx512_range::<FMA>(a, k, &b.data, bias, n, 0, np, out.as_mut_ptr()) };
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn matvec_eligible(b: &Packed) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        b.n % NR == 0 && x86() == X86::Avx512
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = b;
-        false
-    }
+    b.n % NR == 0 && x86() == X86::Avx512
 }
 
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
@@ -165,9 +164,12 @@ pub fn gemm_fma(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f3
     let (n, k) = (b.n, b.k);
     assert!(a.len() >= m * k);
     let mut out = crate::pool::any(m * n);
-    if m == 1 && matvec_eligible(b) {
-        matvec::<false>(&a[..k], b, bias, &mut out[..n]);
-        return out;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if m == 1 && matvec_eligible(b) {
+            matvec::<false>(&a[..k], b, bias, &mut out[..n]);
+            return out;
+        }
     }
     gemm_rows_fma(&a[..m * k], b, bias, &mut out);
     out
@@ -176,9 +178,12 @@ pub fn gemm_fma(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f3
 /// `gemm_into` with FMA micro-kernels (VAD only).
 pub fn gemm_fma_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     assert!(a.len() >= m * b.k && out.len() == m * b.n);
-    if m == 1 && matvec_eligible(b) {
-        matvec::<true>(&a[..b.k], b, bias, &mut out[..b.n]);
-        return;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if m == 1 && matvec_eligible(b) {
+            matvec::<true>(&a[..b.k], b, bias, &mut out[..b.n]);
+            return;
+        }
     }
     gemm_rows_fma(&a[..m * b.k], b, bias, out);
 }
