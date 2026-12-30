@@ -19,13 +19,197 @@
 - **Spoken language identification**: `tinylid` (78 languages, 4-bit Whisper-tiny encoder, ~4 MiB) is part of the library, with its own C API (`include/tinylid.h`), and hears only the speech Silero VAD finds (`tinylid_set_vad`, `tinylid_speech`): music, noise and silence are left out.
 - **Portable & zero dependencies**: multi-threaded Rust library with SIMD kernels for ARM (`i8mm`, `dotprod`, NEON), x86_64 (AVX-512 VNNI, AVX-VNNI, AVX2, AVX), and WebAssembly (SIMD128, Relaxed SIMD).
 
-### Building (Native)
+### Setup Guide
+
+**CPU builds** work on every supported platform (x86_64, aarch64, WebAssembly) with no GPU or CUDA dependencies. **CUDA** is optional and accelerates the Zipformer2 full-context encoder (file transcription, live re-decodes, end-of-turn probes); the streaming pass, VAD, fbank, tinylid, text processing and beam search stay on the CPU, and Zapformer models always use the CPU.
+
+#### 1. Requirements
+
+- Rust 1.85+ (`cargo`, `rustc`; edition 2024). The crate has no third-party dependencies.
+- For CUDA:
+  - NVIDIA GPU with compute capability **8.0+ (Ampere or newer)**. Turing (`sm_75`) and older are not supported by the CUDA kernels (they use inline PTX requiring `sm_80`); use the CPU build on those GPUs.
+  - CUDA toolkit with `nvcc` and the CUDA runtime (`libcudart`) — no cuBLAS/cuDNN needed — plus a driver that supports that toolkit (`nvidia-smi`'s "CUDA Version" must be ≥ your toolkit version).
+  - ~0.9–1 GiB free VRAM: the backend allocates a fixed 768 MiB device arena, uploads expanded int8 weights (~60–100 MiB), and uses a 16 MiB pinned host buffer.
+- For the Python wrapper: the `tinyasr` Python package installed in a virtual environment; the steps below replace its `_native` extension with the ctypes binding from `python_binding/`.
+
+#### 2. Decompress the models
+
+Files in `models/` are gzip-compressed; the library takes uncompressed bytes or files. Decompress at least one recognizer (`.tzf`) and the VAD model:
+
+```bash
+mkdir -p ~/tinyasr-models
+gunzip -c models/en-fa.tzf.gz > ~/tinyasr-models/en-fa.tzf
+gunzip -c models/silero_vad.onnx.gz > ~/tinyasr-models/silero_vad.onnx
+# optional:
+gunzip -c models/tinylid.bin.gz > ~/tinyasr-models/tinylid.bin      # spoken language identification
+gunzip -c models/tinypar.tpar.gz > ~/tinyasr-models/tinypar.tpar    # paragraph / line-break formatting
+```
+
+Audio is mono `f32` at 16 kHz in `[-1, 1]`. One `.tzf` model can cover one or more languages; the loaded model lists its language codes (`Models::langs()` in Rust, `tinyasr_lang_count`/`tinyasr_lang` in C). Each recognition takes **exactly one** of those codes (for example `"en"` or `"fa"` for `en-fa.tzf`). To pick it automatically, use `tinylid` (`lid::Model::detect` in Rust, `tinylid_detect` in C).
+
+#### 3. Build: CPU only (default)
 
 ```bash
 cargo build --release --features c-api
-# library will be built at target/release/libtinyasr.a
-# include headers are at include/tinyasr.h and include/tinylid.h (language identification)
+# C/C++ library: target/release/libtinyasr.a (and .so)
+# headers: include/tinyasr.h and include/tinylid.h
 ```
+
+Rust users can depend on the crate with default features and omit `c-api`. WebAssembly builds come from `web/build.sh` (CPU only).
+
+#### 4. Build with CUDA (optional)
+
+Check the GPU's compute capability and driver:
+
+```bash
+nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv
+```
+
+Pick the matching `TINYASR_CUDA_ARCH` (passed to `nvcc -arch=`):
+
+| Compute capability | `TINYASR_CUDA_ARCH` | Typical GPUs |
+|---|---|---|
+| 8.0 | `sm_80` | A100, A30 |
+| 8.6 | `sm_86` | RTX 30xx, A10, A40, RTX A6000 |
+| 8.7 | `sm_87` | Jetson Orin |
+| 8.9 | `sm_89` | RTX 40xx, L4, L40 |
+| 9.0 | `sm_90` | H100, H200 |
+| 10.0 | `sm_100` | B200, GB200 |
+| 12.0 | `sm_120` | RTX 50xx, RTX PRO Blackwell |
+| ≤ 7.5 | — | CPU build only |
+
+Toolkit notes: CUDA 11.8+/12.x target `sm_80`–`sm_90`; `sm_100`/`sm_120` (Blackwell) require CUDA 12.8+. The repository defaults are CUDA 13.0 (`/usr/local/cuda-13.0`) and `sm_120`.
+
+```bash
+export CUDA_HOME=/usr/local/cuda-13.0   # toolkit root (default: /usr/local/cuda-13.0)
+export TINYASR_CUDA_ARCH=native         # or sm_80 / sm_86 / sm_87 / sm_89 / sm_90 / sm_100 / sm_120
+# optional: export TINYASR_NVCC=/path/to/nvcc
+cargo build --release --features "c-api cuda"
+```
+
+- `TINYASR_CUDA_ARCH=native` (CUDA 11.5+) compiles for the GPU(s) present on the build machine and is the easiest choice for local installs. On any GPU other than Blackwell (`sm_120`), set `TINYASR_CUDA_ARCH` explicitly or use `native`; otherwise the build succeeds but kernels fail to launch and the library falls back to the CPU path.
+- To ship one binary for several GPU generations, set `TINYASR_CUDA_ARCHS` to a comma-separated list (for example `TINYASR_CUDA_ARCHS=sm_80,sm_86,sm_89,sm_90,sm_100,sm_120`); `build.rs` emits one `-gencode` per entry and does not need a GPU at build time. `TINYASR_CUDA_ARCH` selects a single arch / `-arch` value as before (`native` targets only the build machine's GPUs).
+- Set `TINYASR_CUDA_STATIC=1` to link `libcudart_static` instead of dynamic `libcudart` (and drop the CUDA rpath), producing a self-contained binary/wheel that only needs the host NVIDIA driver at runtime.
+- With dynamic linking, at runtime the NVIDIA driver and `libcudart` are needed (the rpath is baked from `CUDA_HOME`; `nvcc` is build-time only).
+- The CUDA backend requires the `std` feature, is Unix-oriented (the build script uses `ar`, rpath), uses the current CUDA device (GPU 0 by default) on the default stream, and assumes GPU encodes on one `Models` instance are serialized by the caller (avoid concurrent GPU transcriptions sharing the same instance).
+- If CUDA initialization, weight upload or an encode fails, the library falls back to the CPU path. Set `TINYASR_CUDA=0` to force CPU. See `CUDA.md` for developer notes and benchmarks.
+
+#### 5. Verify the CUDA backend
+
+```bash
+TINYASR_TEST_MODEL=$HOME/tinyasr-models/en-fa.tzf \
+  cargo test --release --features cuda gpu_matches_cpu -- --nocapture
+```
+
+The test compares the GPU encoder against the CPU reference on a deterministic feature tensor and prints `test model::cuda_tests::gpu_matches_cpu ... ok` with `maxdiff` below `1e-2`. Set `TINYASR_CUDA_DEBUG=1` to see why initialization or encoding failed. If the model path is wrong the test prints a skip message and passes without exercising the GPU.
+
+#### 6. Use the library
+
+- **Rust:** `Models::load(Files { asr, vad })` or `Models::load_file(...)`, then `Session::new(&models, "en", Options::default())` for live audio or `Transcription::new(&models, "en", DEFAULT_BEAM)` for recorded files. See the crate-level docs in `src/lib.rs`.
+- **C/C++:** link `target/release/libtinyasr.a` (or `.so`) and include `include/tinyasr.h` (plus `include/tinylid.h` for language ID). Typical calls: `tinyasr_load_file`, `tinyasr_session_new(m, "en", NULL, 0, 0, err, sizeof err)`, `tinyasr_session_push` (returns JSON events) and `tinyasr_session_finish`. CPU threading: `tinyasr_set_threads(m, n)`.
+- **Python wrapper:** the install script builds with CUDA and replaces the package's `_native` extension with the ctypes binding:
+
+  ```bash
+  CUDA_HOME=/usr/local/cuda-13.0 TINYASR_CUDA_ARCH=native \
+    scripts/install_python_backend.sh .venv/bin/python
+  ```
+
+  For a CPU-only Python install:
+
+  ```bash
+  cargo build --release --features c-api
+  SP="$(.venv/bin/python -c 'import pathlib, tinyasr; print(pathlib.Path(tinyasr.__file__).resolve().parent)')"
+  cp target/release/libtinyasr.so "$SP/"
+  cp python_binding/_native.py python_binding/_audio.py "$SP/"
+  if [ -f "$SP/_native.abi3.so" ]; then mv "$SP/_native.abi3.so" "$SP/_native.abi3.so.disabled"; fi
+  ```
+
+  The ctypes binding finds `libtinyasr.so` next to itself; alternatively point `TINYASR_NATIVE_LIB` at the built shared library.
+
+#### 7. Runtime options and troubleshooting
+
+| Environment variable | Effect |
+|---|---|
+| `TINYASR_CUDA=0` | Force the CPU path (even in CUDA builds) |
+| `TINYASR_CUDA_DEBUG=1` | Print CUDA init / upload / encode errors to stderr |
+| `TINYASR_PROFILE=1` | Print coarse phase timers (`gpu_encode`, `cpu_encode`, …) when models are freed |
+| `TINYASR_CUDA_PROFILE=1` | Print per-encode GPU phase timings |
+| `TINYASR_NATIVE_LIB` | Explicit path to `libtinyasr.so` for the legacy ctypes Python binding |
+| `TINYASR_TEST_MODEL` | `.tzf` path used by `gpu_matches_cpu` |
+| `TINYASR_CUDA_ARCHS` | Comma-separated CUDA arches for a fatbin build (e.g. `sm_80,sm_89,sm_120`) |
+| `TINYASR_CUDA_STATIC` | `1` links `libcudart_static` (self-contained binary/wheel) |
+
+| Problem | Fix |
+|---|---|
+| `nvcc not found at /usr/local/cuda-13.0/bin/nvcc` | Set `CUDA_HOME` (and/or `TINYASR_NVCC`) to your toolkit |
+| `nvcc` fails with PTX / target-architecture errors | Target is below `sm_80`; use an Ampere+ GPU or the CPU-only build |
+| `nvcc` crashes with "Segmentation fault" | Compiler temp space ran out (e.g. `/tmp` on a full tmpfs); point `TMPDIR` at a disk with free space |
+| Test prints "skipping gpu encoder test" | `TINYASR_TEST_MODEL` is unset or the file is missing (use an uncompressed `.tzf`) |
+| `CUDA encoder did not initialize` | GPU init/upload failed: check `TINYASR_CUDA_DEBUG=1`, driver version, and free VRAM (~1 GiB) |
+| Build/run succeeds but `gpu_encode` is unused | Arch mismatch (rebuild with `TINYASR_CUDA_ARCH=native` or the GPU's arch), `TINYASR_CUDA=0`, a Zapformer model, or a pre-Ampere GPU |
+| Python: `libtinyasr.so not found` | Copy the library into the package as shown or set `TINYASR_NATIVE_LIB` |
+
+### Python Library
+
+The repository builds a PyO3 + maturin Python package, `tinyasr-cuda` (import name `tinyasr_cuda`), with CPU and optional CUDA wheels:
+
+- PyO3 extension in `bindings/python/` over the Rust API, built with maturin (`pyproject.toml`).
+- High-level package in `python/tinyasr_cuda/`: `Model`, `Stream`, `Result`, `Word`, `Partial`, `Commit`, model download/cache (`_models.py`, `models.json`), audio decoding (`_audio.py` using ffmpeg or PyAV), and a CLI.
+- Models are downloaded from the pinned URLs in `python/tinyasr_cuda/models.json`, verified by size + SHA-256, and cached (default under the platform user cache directory). Local `.tzf`/`.tzf.gz` and `.onnx`/`.onnx.gz` files can be passed instead; `offline=True` disables downloads.
+- `Model(..., cuda=True)` uses the CUDA full-context encoder when the wheel was built with `--features cuda` and a supported GPU is present (`Ampere+`, ~1 GiB free VRAM); otherwise it falls back to CPU (`model.cuda_active` reports which path is active). `cuda=False` and `TINYASR_CUDA=0` force CPU.
+
+Build locally (CPU wheel):
+
+```bash
+uvx maturin build --release --out dist
+```
+
+Build with CUDA (this machine):
+
+```bash
+CUDA_HOME=/usr/local/cuda-13.0 TINYASR_CUDA_ARCH=native TINYASR_CUDA_STATIC=1 \
+  uvx maturin build --release --features cuda --out dist
+```
+
+Build a portable multi-arch CUDA wheel (no GPU needed at build time):
+
+```bash
+CUDA_HOME=/usr/local/cuda-13.0 \
+TINYASR_CUDA_ARCHS=sm_80,sm_86,sm_89,sm_90,sm_100,sm_120 \
+TINYASR_CUDA_STATIC=1 \
+  uvx maturin build --release --features cuda --out dist
+```
+
+For development, `uvx maturin develop --release` (or `--features cuda` with the CUDA env vars above) installs the extension into the active virtual environment. Install a built wheel with `pip install dist/tinyasr_cuda-*.whl`.
+
+Python usage:
+
+```python
+from tinyasr_cuda import Model
+
+model = Model("en-fa", threads=2)          # downloads/verifies model + VAD, or pass local paths
+print(model.languages, model.cuda_active)
+result = model.transcribe("lecture.mp3", language="en")
+print(result.text)
+for word in result.words:
+    print(word.start, word.end, word.text)
+
+with model.stream(language="en") as stream:
+    for event in stream.push(pcm_s16le_bytes):   # raw 16 kHz mono s16le, <= 1 s per push
+        print(event)                             # Partial / Commit
+    for event in stream.finish():
+        print(event)
+```
+
+CLI:
+
+```bash
+tinyasr-cuda models
+tinyasr-cuda transcribe lecture.mp3 --model en-fa --language en --json
+tinyasr-cuda stream --model en-fa --language en < audio.pcm   # raw 16 kHz mono s16le on stdin
+```
+
+Useful package env vars: `TINYASR_CACHE_DIR` (model cache location), `TINYASR_MODELS_BASE_URL` (mirror base URL), `TINYASR_CUDA=0` (force CPU). `tests/test_python_api.py` has smoke tests (`python -m unittest discover -s tests -v`; set `TINYASR_TEST_MODEL`, `TINYASR_TEST_VAD`, `TINYASR_TEST_AUDIO`, `TINYASR_TEST_LANGUAGE` for integration tests). The older ctypes binding in `python_binding/` and `scripts/install_python_backend.sh` remain available for the existing `tinyasr` PyPI wrapper.
 
 ### Models
 

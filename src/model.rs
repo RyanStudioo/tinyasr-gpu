@@ -1481,7 +1481,14 @@ impl Model {
     /// later.
     #[cold]
     pub fn from_bytes(b: &[u8]) -> Result<Model, &'static str> {
-        Self::from_tensors(Tensors::parse(b)?)
+        Self::from_bytes_with_cuda(b, true)
+    }
+
+    /// Like [`Self::from_bytes`], optionally skipping CUDA encoder setup (`cuda = false` forces CPU;
+    /// ignored in builds without the `cuda` feature).
+    #[cold]
+    pub fn from_bytes_with_cuda(b: &[u8], cuda: bool) -> Result<Model, &'static str> {
+        Self::from_tensors(Tensors::parse(b)?, cuda)
     }
 
     /// Load a `.tzf` model directly from disk, reading one tensor at a time (~1 MiB scratch buffer)
@@ -1489,12 +1496,20 @@ impl Model {
     #[cfg(feature = "std")]
     #[cold]
     pub fn from_file(path: &std::path::Path) -> Result<Model, &'static str> {
+        Self::from_file_with_cuda(path, true)
+    }
+
+    /// Like [`Self::from_file`], optionally skipping CUDA encoder setup (`cuda = false` forces CPU;
+    /// ignored in builds without the `cuda` feature).
+    #[cfg(feature = "std")]
+    #[cold]
+    pub fn from_file_with_cuda(path: &std::path::Path, cuda: bool) -> Result<Model, &'static str> {
         let file = std::fs::File::open(path).map_err(|_| "model file: cannot open")?;
-        Self::from_tensors(Tensors::parse_file(file)?)
+        Self::from_tensors(Tensors::parse_file(file)?, cuda)
     }
 
     #[cold]
-    fn from_tensors(mut w: Tensors<'_>) -> Result<Model, &'static str> {
+    fn from_tensors(mut w: Tensors<'_>, cuda: bool) -> Result<Model, &'static str> {
         let left = w.c("left_context", 0, 1024)?;
         let chunk = w.c("chunk", 1, 512)?;
         let context = w.c("context", 1, 16)?;
@@ -1803,9 +1818,32 @@ impl Model {
         };
         #[cfg(all(feature = "std", feature = "cuda"))]
         {
-            model.gpu = crate::cuda::GpuEncoder::new(&model);
+            let _ = cuda;
+            if cuda {
+                model.gpu = crate::cuda::GpuEncoder::new(&model);
+            }
         }
+        #[cfg(not(all(feature = "std", feature = "cuda")))]
+        let _ = cuda;
         Ok(model)
+    }
+
+    /// Enable or disable (and free) the CUDA full-context encoder. No-op without the `cuda` feature.
+    /// Enabling again re-initializes it unless `TINYASR_CUDA=0` or initialization fails.
+    pub(crate) fn set_cuda(&mut self, enabled: bool) {
+        #[cfg(all(feature = "std", feature = "cuda"))]
+        {
+            if enabled {
+                if self.gpu.is_none() {
+                    let gpu = crate::cuda::GpuEncoder::new(self);
+                    self.gpu = gpu;
+                }
+            } else {
+                self.gpu = None;
+            }
+        }
+        #[cfg(not(all(feature = "std", feature = "cuda")))]
+        let _ = enabled;
     }
 
     /// Stacks + output combination: x (t x dim0) at 50 Hz -> (ceil(t / 2) x 512) at 25 Hz.

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "tinyasr-cuda"
+version = "0.1.0"
+description = "Local speech recognition with TinyASR, with an optional CUDA backend"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "av>=14",
+    "platformdirs>=4",
+]
+classifiers = [
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+]
+
+[project.scripts]
+tinyasr-cuda = "tinyasr_cuda.cli:main"
+
+[tool.maturin]
+manifest-path = "bindings/python/Cargo.toml"
+python-source = "python"
+module-name = "tinyasr_cuda._native"
+strip = true
+exclude = [
+    "models/**",
+    "web/**",
+    "target/**",
+    ".idea/**",
+    ".venv/**",
+    "python_binding/**",
+]

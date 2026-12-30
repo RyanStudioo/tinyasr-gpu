@@ -1,0 +1,25 @@
+[package]
+name = "tinyasr-cuda-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Python bindings for tinyasr (CPU and optional CUDA backend)"
+repository = "https://github.com/RyanStudioo/tinyasr-cuda"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.30.1", features = ["abi3-py312", "extension-module"] }
+tinyasr = { path = "../.." }
+
+[features]
+default = []
+cuda = ["tinyasr/cuda"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

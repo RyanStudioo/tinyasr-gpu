@@ -1,3 +1,10 @@
 target/
 examples/
 Cargo.lock
+!bindings/python/Cargo.lock
+dist/
+.venv/
+__pycache__/
+*.egg-info/
+python/tinyasr_cuda/_native*.so
+python/tinyasr_cuda/_native*.pyd

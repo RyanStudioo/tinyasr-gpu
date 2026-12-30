@@ -235,8 +235,14 @@ pub struct Models {
 
 impl Models {
     pub fn load(f: Files) -> Result<Models, &'static str> {
+        Self::load_with_cuda(f, true)
+    }
+
+    /// Like [`Models::load`], with an explicit CUDA choice: `cuda = false` skips CUDA encoder setup entirely
+    /// (useful when the caller wants the CPU path without allocating GPU memory). Ignored without the `cuda` feature.
+    pub fn load_with_cuda(f: Files, cuda: bool) -> Result<Models, &'static str> {
         Ok(Models {
-            asr: crate::model::Model::from_bytes(f.asr)?,
+            asr: crate::model::Model::from_bytes_with_cuda(f.asr, cuda)?,
             vad: Vad::from_onnx(f.vad)?,
             para: None,
             #[cfg(feature = "std")]
@@ -248,13 +254,34 @@ impl Models {
     /// file is never held in RAM alongside the packed model.
     #[cfg(feature = "std")]
     pub fn load_file(asr: impl AsRef<std::path::Path>, vad: impl AsRef<std::path::Path>) -> Result<Models, &'static str> {
+        Self::load_file_with_cuda(asr, vad, true)
+    }
+
+    /// Like [`Models::load_file`], with an explicit CUDA choice (see [`Models::load_with_cuda`]).
+    #[cfg(feature = "std")]
+    pub fn load_file_with_cuda(
+        asr: impl AsRef<std::path::Path>,
+        vad: impl AsRef<std::path::Path>,
+        cuda: bool,
+    ) -> Result<Models, &'static str> {
         let vad_bytes = std::fs::read(vad).map_err(|_| "vad file: cannot read")?;
         Ok(Models {
-            asr: crate::model::Model::from_file(asr.as_ref())?,
+            asr: crate::model::Model::from_file_with_cuda(asr.as_ref(), cuda)?,
             vad: Vad::from_onnx(&vad_bytes)?,
             para: None,
             exec: None,
         })
+    }
+
+    /// Enable or disable (and free) the CUDA full-context encoder at runtime. Enabling re-initializes it unless
+    /// `TINYASR_CUDA=0` is set or initialization fails. No-op in builds without the `cuda` feature.
+    pub fn set_cuda(&mut self, enabled: bool) {
+        self.asr.set_cuda(enabled);
+    }
+
+    /// Whether the CUDA full-context encoder is currently attached and ready.
+    pub fn cuda_active(&self) -> bool {
+        self.asr.has_gpu()
     }
 
     /// Bind an optional `tinypar` paragraph / line-break model (`.tpar`, uncompressed). `None` disables paragraphing.
