@@ -1,38 +1,88 @@
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
-// bindings: 0 a (f32), 1 q (i32), 2 s (f32)
+// bindings: 0 a (f32), 1 q (packed int8, 4 codes per uint), 2 s (f32)
 layout(set = 0, binding = 0) buffer BA { float a[]; };
-layout(set = 0, binding = 1) buffer BQ { int q[]; };
+layout(set = 0, binding = 1) buffer BQ { uint q[]; };
 layout(set = 0, binding = 2) buffer BS { float s[]; };
 
-shared float sh[128];
+shared float sh[32];
 
 void main() {
     int m = pc.v[0], k = pc.v[1], g = pc.v[2], ng = pc.v[3];
     int tid = int(gl_LocalInvocationID.x);
-    int gi = int(gl_WorkGroupID.x);
-    if (gi >= m * ng) return;
-    int row = gi / ng;
-    int c = gi - row * ng;
+    int hgrp = tid >> 4;
+    int lane = tid & 15;
+    int gi = int(gl_WorkGroupID.x) * 2 + hgrp;
+    bool valid = gi < m * ng;
+    int row = valid ? gi / ng : 0;
+    int c = valid ? gi - row * ng : 0;
     int base = row * k + c * g;
-    float mx = 0.0;
-    for (int j = tid; j < g; j += 128) {
-        float av = abs(a[base + j]);
-        if (av > mx) mx = av;
+    int nwords = g >> 2;
+
+    if (nwords == 16) {
+        float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+        if (valid) {
+            int j = base + (lane << 2);
+            v0 = a[j + 0];
+            v1 = a[j + 1];
+            v2 = a[j + 2];
+            v3 = a[j + 3];
+        }
+        float mx = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        sh[hgrp * 16 + lane] = mx;
+        barrier();
+        for (int st = 8; st > 0; st >>= 1) {
+            if (lane < st) {
+                float o = sh[hgrp * 16 + lane + st];
+                if (o > sh[hgrp * 16 + lane]) sh[hgrp * 16 + lane] = o;
+            }
+            barrier();
+        }
+        if (valid) {
+            float maxv = sh[hgrp * 16 + 0];
+            float inv = maxv > 0.0 ? 127.0 / maxv : 0.0;
+            uint b0 = uint(quant_round(v0 * inv) & 255);
+            uint b1 = uint(quant_round(v1 * inv) & 255);
+            uint b2 = uint(quant_round(v2 * inv) & 255);
+            uint b3 = uint(quant_round(v3 * inv) & 255);
+            q[(base >> 2) + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            if (lane == 0) s[c * m + row] = maxv / 127.0;
+        }
+        return;
     }
-    sh[tid] = mx;
+
+    float mx = 0.0;
+    if (valid) {
+        for (int w = lane; w < nwords; w += 16) {
+            int j = base + (w << 2);
+            float a0 = abs(a[j + 0]);
+            float a1 = abs(a[j + 1]);
+            float a2 = abs(a[j + 2]);
+            float a3 = abs(a[j + 3]);
+            mx = max(mx, max(max(a0, a1), max(a2, a3)));
+        }
+    }
+    sh[hgrp * 16 + lane] = mx;
     barrier();
-    for (int st = 64; st > 0; st >>= 1) {
-        if (tid < st) {
-            float o = sh[tid + st];
-            if (o > sh[tid]) sh[tid] = o;
+    for (int st = 8; st > 0; st >>= 1) {
+        if (lane < st) {
+            float o = sh[hgrp * 16 + lane + st];
+            if (o > sh[hgrp * 16 + lane]) sh[hgrp * 16 + lane] = o;
         }
         barrier();
     }
-    mx = sh[0];
-    float inv = mx > 0.0 ? 127.0 / mx : 0.0;
-    for (int j = tid; j < g; j += 128) {
-        q[base + j] = quant_round(a[base + j] * inv);
+    if (valid) {
+        float maxv = sh[hgrp * 16 + 0];
+        float inv = maxv > 0.0 ? 127.0 / maxv : 0.0;
+        int wbase = base >> 2;
+        for (int w = lane; w < nwords; w += 16) {
+            int j = base + (w << 2);
+            uint b0 = uint(quant_round(a[j + 0] * inv) & 255);
+            uint b1 = uint(quant_round(a[j + 1] * inv) & 255);
+            uint b2 = uint(quant_round(a[j + 2] * inv) & 255);
+            uint b3 = uint(quant_round(a[j + 3] * inv) & 255);
+            q[wbase + w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        if (lane == 0) s[c * m + row] = maxv / 127.0;
     }
-    if (tid == 0) s[c * m + row] = mx / 127.0;
 }

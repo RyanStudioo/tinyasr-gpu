@@ -1,11 +1,12 @@
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
-// bindings: 0 x (f32), 1 q (i32), 2 s (f32)
+// bindings: 0 x (f32), 1 q (packed int8, 4 codes per uint), 2 s (f32)
 layout(set = 0, binding = 0) buffer BX { float x[]; };
-layout(set = 0, binding = 1) buffer BQ { int q[]; };
+layout(set = 0, binding = 1) buffer BQ { uint q[]; };
 layout(set = 0, binding = 2) buffer BS { float s[]; };
 
 shared float sh[32];
+shared int sc[288];
 
 void main() {
     int t = pc.v[0], f = pc.v[1], st = pc.v[2], sf = pc.v[3];
@@ -38,9 +39,18 @@ void main() {
     }
     float maxv = sh[0];
     float inv = maxv > 0.0 ? 127.0 / maxv : 0.0;
-    int base = row * 288 + lane;
     for (int k = 0; k < 9; ++k) {
-        q[base + k * 32] = quant_round(vals[k] * inv);
+        sc[k * 32 + lane] = quant_round(vals[k] * inv);
     }
     if (lane == 0) s[row] = maxv / 127.0;
+    barrier();
+    int wbase = row * 72;
+    for (int wi = lane; wi < 72; wi += 32) {
+        int idx = wi * 4;
+        uint b0 = uint(sc[idx + 0] & 255);
+        uint b1 = uint(sc[idx + 1] & 255);
+        uint b2 = uint(sc[idx + 2] & 255);
+        uint b3 = uint(sc[idx + 3] & 255);
+        q[wbase + wi] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
 }

@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <initializer_list>
+#include <chrono>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -37,6 +38,30 @@ static const char* const VK_LIB_NAMES[] = {"libvulkan.so.1", "libvulkan.so"};
 #endif
 
 static char g_err[1024];
+
+static bool vk_prof_on() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("TINYASR_VULKAN_PROFILE");
+        v = (e && e[0] == '1') ? 1 : 0;
+    }
+    return v != 0;
+}
+static double vk_prof_now_ms() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+static struct VkProf {
+    double begin_ms = 0, wait_ms = 0, alloc_ms = 0, update_ms = 0, record_ms = 0;
+    long dispatches = 0, encodes = 0;
+    void report() const {
+        if (!vk_prof_on() || encodes == 0) return;
+        fprintf(stderr,
+                "vk_profile encodes=%ld dispatches/enc=%.0f begin_avg=%.3fms (wait=%.3f alloc=%.3f update=%.3f record=%.3f)\n",
+                encodes, (double)dispatches / encodes, begin_ms / encodes, wait_ms / encodes,
+                alloc_ms / encodes, update_ms / encodes, record_ms / encodes);
+    }
+} g_prof;
 
 static void set_error(const char* fmt, ...) {
     va_list ap;
@@ -106,6 +131,7 @@ typedef VkResult (*PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo*, const 
 typedef void (*PFN_vkDestroyFence)(VkDevice, VkFence, const VkAllocationCallbacks*);
 typedef VkResult (*PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence*, uint32_t, uint64_t);
 typedef VkResult (*PFN_vkGetFenceStatus)(VkDevice, VkFence);
+typedef VkResult (*PFN_vkResetFences)(VkDevice, uint32_t, const VkFence*);
 
 struct VkApi {
     void* lib = nullptr;
@@ -159,6 +185,7 @@ struct VkApi {
     PFN_vkDestroyFence pDestroyFence;
     PFN_vkWaitForFences pWaitForFences;
     PFN_vkGetFenceStatus pGetFenceStatus;
+    PFN_vkResetFences pResetFences;
 };
 static VkApi vk;
 
@@ -225,6 +252,7 @@ static void load_vulkan_library() {
     load_fn("vkDestroyFence", vk.pDestroyFence);
     load_fn("vkWaitForFences", vk.pWaitForFences);
     load_fn("vkGetFenceStatus", vk.pGetFenceStatus);
+    load_fn("vkResetFences", vk.pResetFences);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -325,14 +353,24 @@ struct Encoder {
     bool pending = false;
     bool recording = false;
     std::vector<MemPool*> temp_pools;
-    std::vector<VkBuffer> temp_bufs;
+    struct TempEntry {
+        Buf buf;
+        VkDeviceSize cap = 0;
+        bool host = false;
+        bool in_use = false;
+    };
+    std::vector<TempEntry> temp_cache;
     std::vector<VkDescriptorPool> desc_pools;
-    size_t desc_used = 0;
-    static const uint32_t DESC_PER_POOL = 4096;
+    size_t desc_pool_idx = 0;
+    uint32_t desc_pool_used = 0;
+    std::vector<VkDescriptorSet> desc_batch;
+    size_t desc_batch_pos = 0;
+    static constexpr uint32_t DESC_PER_POOL = 1024;
+    static constexpr uint32_t DESC_BATCH = 128;
     std::vector<Buf> slabs;
     struct ArenaPos { int slab; VkDeviceSize off; };
     ArenaPos arena_cur{0, 0};
-    Buf scratch_q, scratch_s;
+    Buf scratch_q, scratch_s, scratch_q1, scratch_s1;
     Buf final_out;
     int out_t = 0, out_d = 0;
     Buf out_stage;
@@ -418,8 +456,34 @@ static void alloc_from_pools(Encoder* e, VkDeviceSize bytes, VkDeviceSize align,
     *out_host = host ? p->mapped + off : nullptr;
 }
 
+static VkDeviceSize temp_size_class(VkDeviceSize bytes) {
+    if (bytes <= 256) return 256;
+    VkDeviceSize p = 512;
+    while (p < bytes) {
+        if (p > (1ull << 62)) return bytes;
+        p <<= 1;
+    }
+    return p;
+}
+
 static Buf create_buf(Encoder* e, VkDeviceSize bytes, bool temp, bool host) {
     VkDeviceSize alloc_size = bytes > 0 ? bytes : 16;
+    if (temp) {
+        /* Reuse persistent per-class buffers across encodes; the caller owns the
+         * buffer only for the duration of one encode (reset in encode_begin). */
+        VkDeviceSize cap = temp_size_class(alloc_size);
+        for (auto& en : e->temp_cache) {
+            if (!en.in_use && en.host == host && en.cap == cap) {
+                en.in_use = true;
+                Buf b = en.buf;
+                b.size = cap;
+                b.offset = 0;
+                b.host = host ? en.buf.host : nullptr;
+                return b;
+            }
+        }
+        alloc_size = cap;
+    }
     VkBufferCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     ci.size = alloc_size;
@@ -436,8 +500,11 @@ static Buf create_buf(Encoder* e, VkDeviceSize bytes, bool temp, bool host) {
     alloc_from_pools(e, req.size, req.alignment, req.memoryTypeBits, temp, host, &mem, &off, &hp);
     ck(vk.pBindBufferMemory(dev(), b.buf, mem, off), "vkBindBufferMemory");
     b.host = hp;
-    if (temp) e->temp_bufs.push_back(b.buf);
-    else e->persist_handles.push_back(b.buf);
+    if (temp) {
+        e->temp_cache.push_back({b, alloc_size, host, true});
+    } else {
+        e->persist_handles.push_back(b.buf);
+    }
     return b;
 }
 
@@ -464,6 +531,30 @@ static void barrier_all(Encoder* e) {
                                VK_PIPELINE_STAGE_HOST_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
                                VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+static void barrier_compute(Encoder* e) {
+    if (!e->recording) return;
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vk.pCmdPipelineBarrier(e->cmd,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+static void barrier_transfer_compute(Encoder* e) {
+    if (!e->recording) return;
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vk.pCmdPipelineBarrier(e->cmd,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
@@ -494,77 +585,91 @@ static VkPipeline get_pipeline(int shader) {
     return p;
 }
 
+static VkDescriptorPool new_desc_pool() {
+    VkDescriptorPoolSize sz{};
+    sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sz.descriptorCount = Encoder::DESC_PER_POOL * 12;
+    VkDescriptorPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pci.maxSets = Encoder::DESC_PER_POOL;
+    pci.poolSizeCount = 1;
+    pci.pPoolSizes = &sz;
+    VkDescriptorPool pool = 0;
+    ck(vk.pCreateDescriptorPool(dev(), &pci, nullptr, &pool), "vkCreateDescriptorPool");
+    return pool;
+}
+
+static VkDescriptorSet alloc_desc_set(Encoder* e) {
+    if (e->desc_batch_pos >= e->desc_batch.size()) {
+        if (e->desc_pool_used + Encoder::DESC_BATCH > Encoder::DESC_PER_POOL || e->desc_pools.empty()) {
+            if (!e->desc_pools.empty() && e->desc_pool_used == 0) {
+                /* current pool was freshly created this encode */
+            } else if (!e->desc_pools.empty()) {
+                e->desc_pool_idx++;
+                e->desc_pool_used = 0;
+            }
+            while (e->desc_pool_idx >= e->desc_pools.size())
+                e->desc_pools.push_back(new_desc_pool());
+        }
+        VkDescriptorSet sets[Encoder::DESC_BATCH];
+        VkDescriptorSetLayout layouts[Encoder::DESC_BATCH];
+        for (uint32_t i = 0; i < Encoder::DESC_BATCH; ++i) layouts[i] = g_ctx.dsl;
+        VkDescriptorSetAllocateInfo sai{};
+        sai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        sai.descriptorPool = e->desc_pools[e->desc_pool_idx];
+        sai.descriptorSetCount = Encoder::DESC_BATCH;
+        sai.pSetLayouts = layouts;
+        ck(vk.pAllocateDescriptorSets(dev(), &sai, sets), "vkAllocateDescriptorSets");
+        e->desc_batch.assign(sets, sets + Encoder::DESC_BATCH);
+        e->desc_batch_pos = 0;
+        e->desc_pool_used += Encoder::DESC_BATCH;
+    }
+    return e->desc_batch[e->desc_batch_pos++];
+}
+
 static void dispatch(Encoder* e, int shader, uint32_t gx, uint32_t gy, uint32_t gz,
                      std::initializer_list<Buf> bufs, const PC& pc) {
     if (gx == 0 || gy == 0 || gz == 0) return;
     VkPipeline pipe = get_pipeline(shader);
-    /* descriptor set from per-encode pool */
-    if (e->desc_used % Encoder::DESC_PER_POOL == 0) {
-        size_t pool_idx = e->desc_used / Encoder::DESC_PER_POOL;
-        if (pool_idx >= e->desc_pools.size()) {
-            VkDescriptorPoolSize sz{};
-            sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            sz.descriptorCount = Encoder::DESC_PER_POOL * 12;
-            VkDescriptorPoolCreateInfo pci{};
-            pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            pci.maxSets = Encoder::DESC_PER_POOL;
-            pci.poolSizeCount = 1;
-            pci.pPoolSizes = &sz;
-            VkDescriptorPool pool = 0;
-            ck(vk.pCreateDescriptorPool(dev(), &pci, nullptr, &pool), "vkCreateDescriptorPool");
-            e->desc_pools.push_back(pool);
-        }
-    }
-    size_t pool_idx = e->desc_used / Encoder::DESC_PER_POOL;
-    VkDescriptorPool pool = e->desc_pools[pool_idx];
-    VkDescriptorSetAllocateInfo sai{};
-    sai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    sai.descriptorPool = pool;
-    sai.descriptorSetCount = 1;
-    sai.pSetLayouts = &g_ctx.dsl;
-    VkDescriptorSet set = 0;
-    ck(vk.pAllocateDescriptorSets(dev(), &sai, &set), "vkAllocateDescriptorSets");
-    e->desc_used++;
+    bool prof = vk_prof_on();
+    double t0 = prof ? vk_prof_now_ms() : 0.0;
+    VkDescriptorSet set = alloc_desc_set(e);
+    double t1 = prof ? vk_prof_now_ms() : 0.0;
+    if (prof) { g_prof.alloc_ms += t1 - t0; g_prof.dispatches++; }
 
     VkDescriptorBufferInfo infos[12];
     VkWriteDescriptorSet writes[12];
-    uint32_t nb = (uint32_t)bufs.size();
-    uint32_t i = 0;
+    uint32_t nb = 0;
     for (const Buf& b : bufs) {
-        if (i >= 12) break;
+        if (nb >= 12) break;
         if (b.buf) {
-            infos[i].buffer = b.buf;
-            infos[i].offset = b.offset;
-            infos[i].range = b.size;
+            infos[nb].buffer = b.buf;
+            infos[nb].offset = b.offset;
+            infos[nb].range = b.size;
         } else {
-            infos[i].buffer = g_ctx.dummy_buf;
-            infos[i].offset = 0;
-            infos[i].range = 256;
+            infos[nb].buffer = g_ctx.dummy_buf;
+            infos[nb].offset = 0;
+            infos[nb].range = 256;
         }
-        ++i;
+        writes[nb] = {};
+        writes[nb].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[nb].dstSet = set;
+        writes[nb].dstBinding = nb;
+        writes[nb].descriptorCount = 1;
+        writes[nb].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[nb].pBufferInfo = &infos[nb];
+        ++nb;
     }
-    for (; i < 12; ++i) {
-        infos[i].buffer = g_ctx.dummy_buf;
-        infos[i].offset = 0;
-        infos[i].range = 256;
-    }
-    for (int k = 0; k < 12; ++k) {
-        writes[k] = {};
-        writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[k].dstSet = set;
-        writes[k].dstBinding = (uint32_t)k;
-        writes[k].descriptorCount = 1;
-        writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[k].pBufferInfo = &infos[k];
-    }
-    vk.pUpdateDescriptorSets(dev(), 12, writes, 0, nullptr);
-    (void)nb;
+    vk.pUpdateDescriptorSets(dev(), nb, writes, 0, nullptr);
+    double t2 = prof ? vk_prof_now_ms() : 0.0;
+    if (prof) g_prof.update_ms += t2 - t1;
 
-    barrier_all(e);
+    barrier_compute(e);
     vk.pCmdBindPipeline(e->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vk.pCmdBindDescriptorSets(e->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ctx.pl, 0, 1, &set, 0, nullptr);
     vk.pCmdPushConstants(e->cmd, g_ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), pc.v);
     vk.pCmdDispatch(e->cmd, gx, gy, gz);
+    if (prof) g_prof.record_ms += vk_prof_now_ms() - t2;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -780,6 +885,7 @@ static Buf upload_temp_device(Encoder* e, const void* data, VkDeviceSize bytes) 
     r.dstOffset = dst.offset;
     r.size = bytes;
     vk.pCmdCopyBuffer(e->cmd, stage.buf, dst.buf, 1, &r);
+    barrier_transfer_compute(e);
     return dst;
 }
 
@@ -855,10 +961,17 @@ static Encoder::DLinear upload_linear(Encoder* e, const VulkanLinearDesc& d) {
         if (d.n <= 0 || d.k <= 0 || d.group <= 0 || d.k % d.group != 0)
             throw VkErr{"bad quant linear dims"};
         if (d.group % 32 != 0) throw VkErr{"quant group must be a multiple of 32"};
+        if (d.k % 32 != 0) throw VkErr{"quant k must be a multiple of 32"};
         size_t cnt = (size_t)d.n * d.k;
-        std::vector<int32_t> expanded(cnt);
-        for (size_t i = 0; i < cnt; ++i) expanded[i] = (int32_t)d.wq[i];
-        l.wq = upload_persist(e, expanded.data(), cnt * 4);
+        if (d.kind == 1) {
+            /* raw int8 row-major */
+            l.wq = upload_persist(e, d.wq, cnt);
+        } else if (d.kind == 2) {
+            /* row-major int4, two nibbles per byte */
+            l.wq = upload_persist(e, d.wq, cnt / 2);
+        } else {
+            throw VkErr{"bad quant kind"};
+        }
         l.ws = upload_persist(e, d.ws, (VkDeviceSize)d.n * (d.k / d.group) * 4);
     }
     if (d.bias) {
@@ -877,74 +990,117 @@ static Buf run_gemm_f32_nt(Encoder* e, const Buf& A, int lda, int aoff, const Bu
                            int boff, const Buf& bias, bool has_bias, const Buf& residual,
                            bool has_res, const Buf& C, int ldc, int coff, int m, int n, int k,
                            int act, int batch = 1, int abatch_off = 0, int bbatch_off = 0,
-                           int c_batch_stride = 0) {
-    (void)e;
+                           int c_batch_stride = 0, const Buf& qout = Buf{},
+                           const Buf& sout = Buf{}) {
     PC pc{};
     pc.v[0] = lda; pc.v[1] = aoff; pc.v[2] = ldb; pc.v[3] = boff;
     pc.v[4] = ldc; pc.v[5] = coff; pc.v[6] = m; pc.v[7] = n; pc.v[8] = k;
     pc.v[9] = batch; pc.v[10] = abatch_off; pc.v[11] = bbatch_off; pc.v[12] = c_batch_stride;
     pc.v[13] = has_bias ? 1 : 0; pc.v[14] = act; pc.v[15] = has_res ? 1 : 0;
-    Buf bufs[5] = {A, B, has_bias ? bias : Buf{}, has_res ? residual : Buf{}, C};
-    dispatch(e, SH_gemm_f32_nt, cdiv(n, 8), cdiv(m, 8), (uint32_t)batch,
-             {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4]}, pc);
+    pc.v[16] = (qout.buf && sout.buf) ? 1 : 0;
+    Buf bufs[7] = {A, B, has_bias ? bias : Buf{}, has_res ? residual : Buf{}, C, qout, sout};
+    dispatch(e, SH_gemm_f32_nt, cdiv(n, 64), cdiv(m, 64), (uint32_t)batch,
+             {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6]}, pc);
     return C;
 }
 
 static Buf run_gemm_f32_nn(Encoder* e, const Buf& A, int lda, const Buf& B, int ldb, int boff,
                            const Buf& C, int ldc, int coff, int m, int n, int k, int batch,
                            int abatch_off, int bbatch_off, int cbatch_off, const Buf& mul,
-                           int mul_stride, int mul_off) {
+                           int mul_stride, int mul_off, const Buf& qout = Buf{},
+                           const Buf& sout = Buf{}) {
     PC pc{};
     pc.v[0] = lda; pc.v[1] = ldb; pc.v[2] = boff; pc.v[3] = ldc; pc.v[4] = coff;
     pc.v[5] = m; pc.v[6] = n; pc.v[7] = k;
     pc.v[8] = abatch_off; pc.v[9] = bbatch_off; pc.v[10] = cbatch_off;
     pc.v[11] = mul_stride; pc.v[12] = mul_off; pc.v[13] = mul.buf ? 1 : 0; pc.v[14] = batch;
-    dispatch(e, SH_gemm_f32_nn, cdiv(n, 8), cdiv(m, 8), (uint32_t)batch,
-             {A, B, C, mul}, pc);
+    pc.v[15] = (qout.buf && sout.buf) ? 1 : 0;
+    Buf bufs[6] = {A, B, C, mul, qout, sout};
+    dispatch(e, SH_gemm_f32_nn, cdiv(n, 64), cdiv(m, 64), (uint32_t)batch,
+             {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5]}, pc);
     return C;
 }
 
-static void quant_act(Encoder* e, const Buf& x, int m, int k, int g, int ng) {
+static void require_quant_bufs(const Buf& q, const Buf& s, int m, int k, int g, int ng) {
+    VkDeviceSize need_q = (VkDeviceSize)m * k;
+    VkDeviceSize need_s = (VkDeviceSize)m * ng * 4;
+    if (need_q > q.size || need_s > s.size)
+        throw VkErr{"quant scratch buffer too small: m=" + std::to_string(m) + " k=" +
+                    std::to_string(k) + " g=" + std::to_string(g) + " needq=" +
+                    std::to_string(need_q) + "/" + std::to_string(q.size) + " needs=" +
+                    std::to_string(need_s) + "/" + std::to_string(s.size)};
+}
+
+static void quant_act(Encoder* e, const Buf& x, int m, int k, int g, int ng,
+                      const Buf& qbuf, const Buf& sbuf) {
+    require_quant_bufs(qbuf, sbuf, m, k, g, ng);
     PC pc{};
     pc.v[0] = m; pc.v[1] = k; pc.v[2] = g; pc.v[3] = ng;
-    dispatch(e, SH_quant_act, (uint32_t)(m * ng), 1, 1, {x, e->scratch_q, e->scratch_s}, pc);
+    dispatch(e, SH_quant_act, (uint32_t)((m * ng + 1) / 2), 1, 1, {x, qbuf, sbuf}, pc);
 }
 
 static Buf quant_gemm_apply(Encoder* e, const Encoder::DLinear& L, int m, const Buf& residual,
-                            int act, const Buf& out_override, const Buf& orig, const Buf& bypass) {
+                            int act, const Buf& out_override, const Buf& orig, const Buf& bypass,
+                            const Buf& aq, const Buf& as, const Buf& qout, const Buf& sout) {
     Buf out = out_override.buf ? out_override : arena_alloc_f32(e, (VkDeviceSize)m * L.n);
     int ng = L.k / L.group;
+    require_quant_bufs(aq, as, m, L.k, L.group, ng);
     PC pc{};
     pc.v[0] = m; pc.v[1] = L.n; pc.v[2] = L.k; pc.v[3] = L.group; pc.v[4] = ng;
     pc.v[5] = L.has_bias ? 1 : 0; pc.v[6] = act;
     pc.v[7] = residual.buf ? 1 : 0;
     pc.v[8] = (orig.buf && bypass.buf) ? 1 : 0;
-    Buf bufs[9] = {e->scratch_q, e->scratch_s, L.wq, L.ws, L.bias, residual, orig, bypass, out};
-    dispatch(e, SH_gemm_quant, cdiv(L.n, 8), cdiv(m, 8), 1,
-             {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8]}, pc);
+    pc.v[9] = L.kind;
+    pc.v[10] = (qout.buf && sout.buf) ? 1 : 0;
+    Buf bufs[11] = {aq, as, L.wq, L.ws, L.bias, residual, orig, bypass, out, qout, sout};
+    dispatch(e, SH_gemm_quant, cdiv(L.n, 64), cdiv(m, 32), 1,
+             {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+              bufs[8], bufs[9], bufs[10]},
+             pc);
     return out;
 }
 
 static Buf linear_apply_ex(Encoder* e, const Encoder::DLinear& L, const Buf& x, int m,
                            const Buf& out_override, const Buf& residual, int act,
-                           const Buf& orig, const Buf& bypass) {
+                           const Buf& orig, const Buf& bypass, const Buf* pre_q = nullptr,
+                           const Buf* pre_s = nullptr, Buf* emit_q = nullptr,
+                           Buf* emit_s = nullptr) {
     Buf out = out_override.buf ? out_override : arena_alloc_f32(e, (VkDeviceSize)m * L.n);
+    bool emit = emit_q && emit_s && emit_q->buf && emit_s->buf && (L.n % 64 == 0);
     if (L.kind == 0) {
+        if (emit) {
+            VkDeviceSize need_q = (VkDeviceSize)m * L.n;
+            VkDeviceSize need_s = (VkDeviceSize)m * (L.n / 64) * 4;
+            if (need_q > emit_q->size || need_s > emit_s->size)
+                throw VkErr{"quant output buffer too small"};
+        }
         run_gemm_f32_nt(e, x, L.k, 0, L.wf, L.k, 0, L.bias, L.has_bias, residual,
-                        residual.buf != 0, out, L.n, 0, m, L.n, L.k, act);
+                        residual.buf != 0, out, L.n, 0, m, L.n, L.k, act, 1, 0, 0, 0,
+                        emit ? *emit_q : Buf{}, emit ? *emit_s : Buf{});
         return out;
     }
     int ng = L.k / L.group;
-    int need_q = m * L.k;
-    int need_s = m * ng;
-    if ((VkDeviceSize)need_q * 4 > e->scratch_q.size || (VkDeviceSize)need_s * 4 > e->scratch_s.size)
-        throw VkErr{"quant scratch buffer too small: m=" + std::to_string(m) + " k=" +
-                    std::to_string(L.k) + " g=" + std::to_string(L.group) + " needq=" +
-                    std::to_string((VkDeviceSize)need_q * 4) + "/" + std::to_string(e->scratch_q.size) +
-                    " needs=" + std::to_string((VkDeviceSize)need_s * 4) + "/" +
-                    std::to_string(e->scratch_s.size)};
-    quant_act(e, x, m, L.k, L.group, ng);
-    return quant_gemm_apply(e, L, m, residual, act, out_override, orig, bypass);
+    Buf aq, as;
+    if (pre_q && pre_q->buf) {
+        aq = *pre_q;
+        as = (pre_s && pre_s->buf) ? *pre_s : e->scratch_s;
+        require_quant_bufs(aq, as, m, L.k, L.group, ng);
+    } else {
+        bool conflict = emit && emit_q->buf == e->scratch_q.buf;
+        aq = conflict ? e->scratch_q1 : e->scratch_q;
+        as = conflict ? e->scratch_s1 : e->scratch_s;
+        quant_act(e, x, m, L.k, L.group, ng, aq, as);
+    }
+    if (emit) {
+        if ((pre_q && pre_q->buf && (emit_q->buf == pre_q->buf || emit_s->buf == as.buf)))
+            throw VkErr{"quant output aliases quant input"};
+        VkDeviceSize need_q = (VkDeviceSize)m * L.n;
+        VkDeviceSize need_s = (VkDeviceSize)m * (L.n / 64) * 4;
+        if (need_q > emit_q->size || need_s > emit_s->size)
+            throw VkErr{"quant output buffer too small"};
+    }
+    return quant_gemm_apply(e, L, m, residual, act, out_override, orig, bypass, aq, as,
+                            emit ? *emit_q : Buf{}, emit ? *emit_s : Buf{});
 }
 
 static Buf linear_apply(Encoder* e, const Encoder::DLinear& L, const Buf& x, int m) {
@@ -971,12 +1127,62 @@ static void run_layer(Encoder* e, const Encoder::DLayer& L, const Buf& xin_in, i
     Buf x = xin;
     Buf none;
 
+    Buf qa = e->scratch_q, sa = e->scratch_s, qb = e->scratch_q1, sb = e->scratch_s1;
+    Buf hq, hs;
+    bool have_q = false;
+
+    auto can_emit = [](const Encoder::DLinear& prod, const Encoder::DLinear& cons) {
+        return prod.n > 0 && prod.n % 64 == 0 && cons.kind != 0 && cons.k == prod.n &&
+               cons.group == 64;
+    };
+    auto apply_lin = [&](const Encoder::DLinear& Lc, const Buf& in, const Buf& residual, int act,
+                         const Buf& orig_b, const Buf& bypass_b, bool use_pre, bool allow_emit,
+                         const Encoder::DLinear& nextL) -> Buf {
+        const Buf* pq = (use_pre && have_q && Lc.kind != 0) ? &hq : nullptr;
+        const Buf* ps = pq ? &hs : nullptr;
+        bool emit = allow_emit && can_emit(Lc, nextL);
+        Buf eq, es;
+        if (emit) {
+            if (pq && hq.buf == qa.buf) {
+                eq = qb;
+                es = sb;
+            } else {
+                eq = qa;
+                es = sa;
+            }
+        }
+        Buf out = linear_apply_ex(e, Lc, in, t, none, residual, act, orig_b, bypass_b, pq, ps,
+                                  emit ? &eq : nullptr, emit ? &es : nullptr);
+        if (emit) {
+            have_q = true;
+            hq = eq;
+            hs = es;
+        } else {
+            have_q = false;
+        }
+        return out;
+    };
+
     /* attention */
     const auto& at = L.attn;
     int heads = at.heads, qd = at.qd, pd = at.pd;
     int qdim = heads * qd;
     int wstride = 2 * qdim + heads * pd;
-    Buf y = linear_apply(e, at.in_proj, x, t);
+    bool share_x = at.in_proj.kind != 0 && L.ff1.inp.kind != 0 && at.in_proj.k == dim &&
+                   L.ff1.inp.k == dim && at.in_proj.group == L.ff1.inp.group &&
+                   at.in_proj.k > 0 && at.in_proj.group > 0 && t > 0;
+    Buf y;
+    if (share_x) {
+        int ng = at.in_proj.k / at.in_proj.group;
+        quant_act(e, x, t, at.in_proj.k, at.in_proj.group, ng, qb, sb);
+        y = linear_apply_ex(e, at.in_proj, x, t, none, none, 0, none, none, &qb, &sb);
+        hq = qb;
+        hs = sb;
+        have_q = true;
+    } else {
+        y = linear_apply(e, at.in_proj, x, t);
+        have_q = false;
+    }
     int tk = t;
     int wpad = (t + 3) & ~3;
     int np = 2 * t - 1;
@@ -993,77 +1199,92 @@ static void run_layer(Encoder* e, const Encoder::DLayer& L, const Buf& xin_in, i
 
     /* ff1 */
     {
-        Buf h = linear_apply_ex(e, L.ff1.inp, x, t, none, none, 1, none, none);
-        x = linear_apply_ex(e, L.ff1.out, h, t, none, x, 0, none, none);
+        Buf h = apply_lin(L.ff1.inp, x, none, 1, none, none, share_x, true, L.ff1.out);
+        x = apply_lin(L.ff1.out, h, x, 0, none, none, true, true, L.nonlin.inp);
     }
 
     /* nonlinear attention */
     {
         int hid = L.nonlin.hid;
-        Buf z = linear_apply(e, L.nonlin.inp, x, t);
+        Buf z = apply_lin(L.nonlin.inp, x, none, 0, none, none, true, false, L.nonlin.inp);
         Buf xs = arena_alloc_f32(e, (VkDeviceSize)t * hid);
         PC pc{};
         pc.v[0] = t; pc.v[1] = hid;
         dispatch(e, SH_nonlin_gate, cdiv(t * hid, 256), 1, 1, {z, xs}, pc);
         Buf o = arena_alloc_f32(e, (VkDeviceSize)t * hid);
+        bool emit_o = L.nonlin.out.kind != 0 && L.nonlin.out.k == hid && hid > 0 &&
+                      hid % 64 == 0 && L.nonlin.out.group == 64;
+        Buf oq, os;
+        if (emit_o) {
+            oq = qa;
+            os = sa;
+        }
         run_gemm_f32_nn(e, wts, wpad, xs, hid, 0, o, hid, 0, t, hid, tk, 1, 0, 0, 0, z, 3 * hid,
-                        2 * hid);
-        x = linear_apply_ex(e, L.nonlin.out, o, t, none, x, 0, none, none);
+                        2 * hid, emit_o ? oq : Buf{}, emit_o ? os : Buf{});
+        if (emit_o) {
+            have_q = true;
+            hq = oq;
+            hs = os;
+        } else {
+            have_q = false;
+        }
+        x = apply_lin(L.nonlin.out, o, x, 0, none, none, true, true, L.sa1.inp);
     }
 
-    auto self_attn = [&](const Encoder::DSelfAttn& sa) {
-        int hv = sa.inp.n;
-        int d = hv / sa.heads;
-        Buf v = linear_apply(e, sa.inp, x, t);
+    auto self_attn = [&](const Encoder::DSelfAttn& sa_w, const Encoder::DLinear& next_after) {
+        int hv = sa_w.inp.n;
+        int d = hv / sa_w.heads;
+        Buf v = apply_lin(sa_w.inp, x, none, 0, none, none, true, false, sa_w.inp);
         Buf o = arena_alloc_f32(e, (VkDeviceSize)t * hv);
-        run_gemm_f32_nn(e, wts, wpad, v, hv, 0, o, hv, 0, t, d, tk, sa.heads, t * wpad, d, d,
+        run_gemm_f32_nn(e, wts, wpad, v, hv, 0, o, hv, 0, t, d, tk, sa_w.heads, t * wpad, d, d,
                         none, 0, 0);
-        x = linear_apply_ex(e, sa.out, o, t, none, x, 0, none, none);
+        x = apply_lin(sa_w.out, o, x, 0, none, none, false, true, next_after);
     };
-    self_attn(L.sa1);
+    self_attn(L.sa1, L.conv1.inp);
 
-    auto conv_add = [&](const Encoder::DConv& cv) {
+    auto conv_add = [&](const Encoder::DConv& cv, const Encoder::DLinear& next_after) {
         int d = cv.dim;
         int k = cv.kernel;
         int lp = k / 2;
-        Buf z = linear_apply(e, cv.inp, x, t);
+        Buf z = apply_lin(cv.inp, x, none, 0, none, none, true, false, cv.inp);
         Buf pad = arena_alloc_f32(e, (VkDeviceSize)(t + 2 * lp) * d);
         {
             PC pc{};
             pc.v[0] = t; pc.v[1] = d; pc.v[2] = lp;
-            dispatch(e, SH_gate_pad, cdiv((t + 2 * lp) * d, 256), 1, 1, {z, pad}, pc);
+            dispatch(e, SH_gate_pad, cdiv(d, 64), cdiv(t + 2 * lp, 4), 1, {z, pad}, pc);
         }
         Buf yo = arena_alloc_f32(e, (VkDeviceSize)t * d);
         {
             PC pc{};
             pc.v[0] = t; pc.v[1] = d; pc.v[2] = k; pc.v[3] = lp;
-            dispatch(e, SH_conv_dw_swoosh, cdiv(t * d, 256), 1, 1,
+            dispatch(e, SH_conv_dw_swoosh, cdiv(d, 64), cdiv(t, 4), 1,
                      {pad, cv.causal_w, cv.causal_b, cv.chunk_w, cv.chunk_b, cv.scale, yo}, pc);
         }
-        x = linear_apply_ex(e, cv.out, yo, t, none, x, 0, none, none);
+        x = apply_lin(cv.out, yo, x, 0, none, none, false, true, next_after);
     };
-    conv_add(L.conv1);
+    conv_add(L.conv1, L.ff2.inp);
 
     /* ff2 with mid bypass */
     {
-        Buf h = linear_apply_ex(e, L.ff2.inp, x, t, none, none, 1, none, none);
-        if (L.ff2.out.kind == 1) {
-            x = linear_apply_ex(e, L.ff2.out, h, t, none, x, 0, xin, L.bypass_mid);
+        Buf h = apply_lin(L.ff2.inp, x, none, 1, none, none, true, true, L.ff2.out);
+        if (L.ff2.out.kind != 0) {
+            x = apply_lin(L.ff2.out, h, x, 0, xin, L.bypass_mid, true, true, L.sa2.inp);
         } else {
-            x = linear_apply_ex(e, L.ff2.out, h, t, none, x, 0, none, none);
+            x = apply_lin(L.ff2.out, h, x, 0, none, none, true, false, L.sa2.inp);
             PC pc{};
             pc.v[0] = t; pc.v[1] = dim;
             dispatch(e, SH_bypass_inplace, cdiv(t * dim, 256), 1, 1, {x, xin, L.bypass_mid}, pc);
+            have_q = false;
         }
     }
 
-    self_attn(L.sa2);
-    conv_add(L.conv2);
+    self_attn(L.sa2, L.conv2.inp);
+    conv_add(L.conv2, L.ff3.inp);
 
     /* ff3 */
     {
-        Buf h = linear_apply_ex(e, L.ff3.inp, x, t, none, none, 1, none, none);
-        x = linear_apply_ex(e, L.ff3.out, h, t, none, x, 0, none, none);
+        Buf h = apply_lin(L.ff3.inp, x, none, 1, none, none, true, true, L.ff3.out);
+        x = apply_lin(L.ff3.out, h, x, 0, none, none, true, false, L.ff3.out);
     }
 
     /* fused BiasNorm + final bypass, written back into xin (matches CUDA) */
@@ -1089,11 +1310,11 @@ static bool conv3(Encoder* e, const Buf& x, int t, int f, int cin, const Encoder
         arena_alloc_zeroed(e, bot);
     }
     Buf out_slice = slice_buf(padded, (VkDeviceSize)pad * fo * lin.n, (VkDeviceSize)rows * lin.n);
-    if (lin.kind == 1 && cin == 32 && lin.k == 288 && lin.group == 288) {
-        if ((VkDeviceSize)rows * 288 * 4 > e->scratch_q.size ||
+    if (lin.kind != 0 && cin == 32 && lin.k == 288 && lin.group == 288) {
+        if ((VkDeviceSize)rows * 288 > e->scratch_q.size ||
             (VkDeviceSize)rows * 4 > e->scratch_s.size)
             throw VkErr{"quant scratch (im2col) too small: rows=" + std::to_string(rows) +
-                        " q=" + std::to_string((VkDeviceSize)rows * 288 * 4) + "/" +
+                        " q=" + std::to_string((VkDeviceSize)rows * 288) + "/" +
                         std::to_string(e->scratch_q.size) + " s=" +
                         std::to_string((VkDeviceSize)rows * 4) + "/" +
                         std::to_string(e->scratch_s.size)};
@@ -1102,7 +1323,8 @@ static bool conv3(Encoder* e, const Buf& x, int t, int f, int cin, const Encoder
         pc.v[6] = to; pc.v[7] = rows;
         dispatch(e, SH_im2col_quant_c32, (uint32_t)rows, 1, 1, {x, e->scratch_q, e->scratch_s}, pc);
         Buf none;
-        quant_gemm_apply(e, lin, rows, none, 2, out_slice, none, none);
+        quant_gemm_apply(e, lin, rows, none, 2, out_slice, none, none, e->scratch_q, e->scratch_s,
+                         none, none);
     } else {
         int cols = 9 * cin;
         Buf col = arena_alloc_f32(e, (VkDeviceSize)rows * cols);
@@ -1143,6 +1365,7 @@ void* tinyasr_vulkan_new(void) {
         ck(vk.pAllocateCommandBuffers(dev(), &cai, &e->cmd), "vkAllocateCommandBuffers");
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         ck(vk.pCreateFence(dev(), &fci, nullptr, &e->fence), "vkCreateFence");
         return (void*)e;
     } catch (const VkErr& ex) {
@@ -1160,7 +1383,7 @@ void tinyasr_vulkan_free(void* enc) {
     try {
         if (g_ctx.dev) vk.pDeviceWaitIdle(dev());
         flush_init_uploads(e);
-        for (VkBuffer b : e->temp_bufs) vk.pDestroyBuffer(dev(), b, nullptr);
+        for (auto& en : e->temp_cache) vk.pDestroyBuffer(dev(), en.buf.buf, nullptr);
         for (VkBuffer b : e->persist_handles) vk.pDestroyBuffer(dev(), b, nullptr);
         for (VkDescriptorPool p : e->desc_pools) vk.pDestroyDescriptorPool(dev(), p, nullptr);
         for (MemPool* p : e->temp_pools) {
@@ -1177,6 +1400,8 @@ void tinyasr_vulkan_free(void* enc) {
         if (e->cmdpool) vk.pDestroyCommandPool(dev(), e->cmdpool, nullptr);
         for (auto* s : e->stacks) delete s;
         delete e;
+        g_prof.report();
+        g_prof = VkProf{};
     } catch (...) {
     }
 }
@@ -1319,7 +1544,7 @@ static int conv_embed_t2(int t_feats) {
 static void scratch_bounds(const Encoder* e, int t_feats, int tc, size_t* need_q, size_t* need_s) {
     size_t nq = 1, ns = 1;
     auto consider = [&](const Encoder::DLinear& L, long long rows) {
-        if (L.kind == 1 && rows > 0) {
+        if (L.kind != 0 && rows > 0) {
             size_t q = (size_t)rows * (size_t)L.k;
             size_t s = (size_t)rows * (size_t)(L.k / L.group);
             if (q > nq) nq = q;
@@ -1377,21 +1602,26 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
                                 const float* const* pe_by_stack, int n_stacks) {
     Encoder* e = (Encoder*)enc;
     try {
+        bool prof = vk_prof_on();
+        double pt0 = prof ? vk_prof_now_ms() : 0.0;
         if (!e->has_embed) throw VkErr{"encoder has no embed"};
         if (lang < 0 || lang >= e->n_langs) throw VkErr{"bad language index"};
         if ((int)e->stacks.size() != n_stacks) throw VkErr{"stack count mismatch"};
         if (e->pending) {
+            double tw = prof ? vk_prof_now_ms() : 0.0;
             ck(vk.pWaitForFences(dev(), 1, &e->fence, 1, UINT64_MAX), "wait pending");
+            if (prof) g_prof.wait_ms += vk_prof_now_ms() - tw;
             e->pending = false;
         }
         flush_init_uploads(e);
 
-        /* reset per-encode resources */
-        for (VkBuffer b : e->temp_bufs) vk.pDestroyBuffer(dev(), b, nullptr);
-        e->temp_bufs.clear();
-        for (MemPool* p : e->temp_pools) p->used = 0;
+        /* reset per-encode resources (buffers are cached and reused across encodes) */
+        for (auto& en : e->temp_cache) en.in_use = false;
         for (VkDescriptorPool p : e->desc_pools) vk.pResetDescriptorPool(dev(), p, 0);
-        e->desc_used = 0;
+        e->desc_pool_idx = 0;
+        e->desc_pool_used = 0;
+        e->desc_batch.clear();
+        e->desc_batch_pos = 0;
         e->slabs.clear();
         e->arena_cur = {0, 0};
         e->out_stage = Buf{};
@@ -1407,8 +1637,10 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
         scratch_bounds(e, t_feats, p_t2, &need_q, &need_s);
         need_q += need_q / 8 + 256;
         need_s += need_s / 8 + 64;
-        e->scratch_q = create_buf(e, need_q * 4, true, false);
+        e->scratch_q = create_buf(e, need_q, true, false);
         e->scratch_s = create_buf(e, need_s * 4, true, false);
+        e->scratch_q1 = create_buf(e, need_q, true, false);
+        e->scratch_s1 = create_buf(e, need_s * 4, true, false);
 
         Buf df = upload_temp_device(e, feats, (VkDeviceSize)t_feats * 80 * 4);
 
@@ -1501,13 +1733,15 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
                     }
                     cur = up;
                 }
-                Buf oc = arena_alloc_f32(e, (VkDeviceSize)tc * st->dim);
-                {
+                if (si == n_stacks - 1 || e->stacks[si + 1]->dim != st->dim) {
+                    outs.push_back(cur);
+                } else {
+                    Buf oc = arena_alloc_f32(e, (VkDeviceSize)tc * st->dim);
                     PC pc{};
                     pc.v[0] = tc * st->dim;
                     dispatch(e, SH_copy_f32, cdiv(tc * st->dim, 256), 1, 1, {oc, cur}, pc);
+                    outs.push_back(oc);
                 }
-                outs.push_back(oc);
             }
 
             struct Piece { int s, a, b; };
@@ -1554,20 +1788,17 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
             /* wait for copy; end command buffer */
             ck(vk.pEndCommandBuffer(e->cmd), "end cmd");
             e->recording = false;
-            /* reset fence before submit */
-            VkFenceCreateInfo fci{};
-            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-            VkFence newf = 0;
-            /* reuse fence: must be unsignaled. Recreate is simple and safe. */
-            vk.pDestroyFence(dev(), e->fence, nullptr);
-            ck(vk.pCreateFence(dev(), &fci, nullptr, &newf), "create fence");
-            e->fence = newf;
+            ck(vk.pResetFences(dev(), 1, &e->fence), "vkResetFences");
             VkSubmitInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount = 1;
             si.pCommandBuffers = &e->cmd;
             ck(vk.pQueueSubmit(g_ctx.queue, 1, &si, e->fence), "vkQueueSubmit");
             e->pending = true;
+            if (prof) {
+                g_prof.begin_ms += vk_prof_now_ms() - pt0;
+                g_prof.encodes++;
+            }
             return 1;
         }
     } catch (const VkErr& ex) {

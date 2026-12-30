@@ -208,15 +208,35 @@ impl HostLin {
                         st[c * q.n + row] = s[row * ng + c];
                     }
                 }
-                (
-                    1,
-                    q.n as i32,
-                    q.k as i32,
-                    q.group() as i32,
-                    w,
-                    Vec::new(),
-                    st,
-                )
+                // kind 1: raw int8 row-major; kind 2: row-major int4, two codes per byte
+                // (low nibble = even k, high nibble = odd k, each two's complement).
+                if q.is_int4() {
+                    let mut packed = vec![0i8; w.len() / 2];
+                    for i in 0..packed.len() {
+                        let lo = ((w[2 * i] as u8) >> 4) & 0x0f;
+                        let hi = ((w[2 * i + 1] as u8) >> 4) & 0x0f;
+                        packed[i] = (lo | (hi << 4)) as i8;
+                    }
+                    (
+                        2,
+                        q.n as i32,
+                        q.k as i32,
+                        q.group() as i32,
+                        packed,
+                        Vec::new(),
+                        st,
+                    )
+                } else {
+                    (
+                        1,
+                        q.n as i32,
+                        q.k as i32,
+                        q.group() as i32,
+                        w,
+                        Vec::new(),
+                        st,
+                    )
+                }
             }
             crate::kernels::Weight::I8(q) => (
                 0,

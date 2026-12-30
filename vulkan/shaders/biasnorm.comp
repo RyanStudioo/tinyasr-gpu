@@ -18,6 +18,42 @@ void main() {
     if (r >= rows) return;
     int base = int(r) * int(d);
     float sum = 0.0;
+    if (d <= 512) {
+        float xv[4];
+        for (int e = 0; e < 4; ++e) {
+            int c = tid + e * 128;
+            if (c < d) {
+                float xc = x[base + c];
+                xv[e] = xc;
+                float diff = xc - bias[c];
+                sum += diff * diff;
+            } else {
+                xv[e] = 0.0;
+            }
+        }
+        sh[tid] = sum;
+        barrier();
+        for (int st = 64; st > 0; st >>= 1) {
+            if (tid < st) sh[tid] += sh[tid + st];
+            barrier();
+        }
+        float ms = sh[0] * (1.0 / float(d));
+        float s = scale / sqrt(ms);
+        for (int e = 0; e < 4; ++e) {
+            int c = tid + e * 128;
+            if (c >= d) continue;
+            float nv = xv[e] * s;
+            if (mode == 0) {
+                out_[base + c] = nv;
+            } else if (mode == 1) {
+                float o = aux1[base + c];
+                out_[base + c] = o + (nv - o) * aux2[c];
+            } else {
+                out_[base + c] = nv + aux1[c];
+            }
+        }
+        return;
+    }
     for (int c = tid; c < d; c += 128) {
         float diff = x[base + c] - bias[c];
         sum += diff * diff;

@@ -11,9 +11,10 @@
 extern "C" {
 #endif
 
-/* kind = 0: f32 weights (wf: n x k), kind = 1: quantized int8/int4 weights
- * expanded to int8 row-major (wq: n x k) with f32 group scales
- * (ws: n x (k/group)). bias: n floats or NULL. */
+/* kind = 0: f32 weights (wf: n x k), kind = 1: int8 row-major weights
+ * (wq: n x k), kind = 2: int4 row-major weights, two two's-complement codes per
+ * byte (low nibble = even k, wq: n x k / 2); kind 1/2 have f32 group scales
+ * transposed to [k/group][n] (ws) and k a multiple of 32. bias: n floats or NULL. */
 typedef struct {
     int kind;
     int n;

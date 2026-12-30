@@ -3250,8 +3250,20 @@ mod cuda_profile_tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             *v = ((seed >> 33) as f32) / ((1u64 << 30) as f32) - 1.0;
         }
-        let t0 = std::time::Instant::now();
-        let (g, te) = m.gpu.as_ref().unwrap().encode(&m, &feats, t, 0).unwrap();
-        eprintln!("gpu encode t={t} te={te} len={} wall={:.3}ms", g.len(), t0.elapsed().as_secs_f64() * 1e3);
+        let reps: usize = std::env::var("TINYASR_TEST_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        let mut best = f64::MAX;
+        let mut total = 0f64;
+        let mut len = 0usize;
+        let mut te_last = 0usize;
+        for _ in 0..reps {
+            let t0 = std::time::Instant::now();
+            let (g, te) = m.gpu.as_ref().unwrap().encode(&m, &feats, t, 0).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            best = best.min(ms);
+            total += ms;
+            len = g.len();
+            te_last = te;
+        }
+        eprintln!("gpu encode t={t} te={te_last} len={len} best={best:.3}ms avg={:.3}ms n={reps}", total / reps as f64);
     }
 }

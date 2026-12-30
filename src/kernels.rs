@@ -6177,6 +6177,10 @@ impl Quant {
         self.group
     }
 
+    pub(crate) fn is_int4(&self) -> bool {
+        self.int4
+    }
+
     /// Row-major codes (int4: code * 16 in -128..=112 as in the CPU kernels) and per-(row, group) scales
     /// (for int4: scale / 16, matching `Quant::at`).
     pub(crate) fn export_cuda(&self) -> (Vec<i8>, Vec<f32>) {
