@@ -287,6 +287,34 @@ pub(crate) struct GpuEncoder {
     enc_dim: usize,
     d0: usize,
     pos_dim: usize,
+    /// Relative positional encodings by signed integer offset `-cap..=cap`, rows of `pos_dim`.
+    /// Every encode of any length reuses these rows run-length-contiguous (same `rel_pe(v)` values).
+    pe: std::sync::Mutex<PeCache>,
+}
+
+struct PeCache {
+    cap: usize,
+    rows: Vec<f32>,
+}
+
+impl PeCache {
+    fn ensure(&mut self, need: usize, pos_dim: usize) {
+        if need <= self.cap && !self.rows.is_empty() {
+            return;
+        }
+        // First call covers every encode length the file/stream paths use (a few seconds to tens of seconds),
+        // so later, slightly different probe lengths never reallocate or retrigger the table build.
+        let cap = need.max(2048).max(self.cap.saturating_mul(2));
+        let mut rows = vec![0f32; (2 * cap + 1) * pos_dim];
+        let total = 2 * cap + 1;
+        crate::par::chunks_mut(&mut rows, 64 * pos_dim, total * pos_dim * 16, |b, o| {
+            for (i, row) in o.chunks_exact_mut(pos_dim).enumerate() {
+                crate::model::rel_pe((b * 64 + i) as f32 - cap as f32, pos_dim, row);
+            }
+        });
+        self.cap = cap;
+        self.rows = rows;
+    }
 }
 
 // The GPU weights are read-only after construction; encode calls are serialized by the
@@ -311,7 +339,13 @@ impl GpuEncoder {
         }
         let enc_dim = m.stacks.iter().map(|s| s.dim).max().unwrap_or(0);
         let d0 = m.embed.as_ref().map_or(0, |e| e.out.n());
-        let mut e = GpuEncoder { ptr, enc_dim, d0, pos_dim: m.pos_dim };
+        let mut e = GpuEncoder {
+            ptr,
+            enc_dim,
+            d0,
+            pos_dim: m.pos_dim,
+            pe: std::sync::Mutex::new(PeCache { cap: 0, rows: Vec::new() }),
+        };
         if let Err(msg) = e.build(m) {
             if debug_enabled() {
                 eprintln!("tinyasr CUDA: upload failed: {msg}");
@@ -434,8 +468,16 @@ impl GpuEncoder {
         self.check(r)
     }
 
-    /// Positional encodings and shape checks for one encode. None if the input is too short/invalid.
-    fn encode_prepare(&self, m: &Model, feats: &[f32], t: usize, lang: usize) -> Option<(Vec<Vec<f32>>, Vec<usize>)> {
+    /// Shape checks for one encode and pointers into the cached relative-positional-encoding table.
+    /// None if the input is too short/invalid.
+    fn encode_prepare<'a>(
+        &self,
+        m: &Model,
+        feats: &[f32],
+        t: usize,
+        lang: usize,
+        cache: &'a mut PeCache,
+    ) -> Option<Vec<*const f32>> {
         fn conv_len(t: usize, st: usize) -> Option<usize> {
             if t < 3 {
                 None
@@ -453,42 +495,36 @@ impl GpuEncoder {
             return None;
         }
         let pos_dim = self.pos_dim;
-        // Stacks sharing the same frame length share one positional-encoding buffer.
-        let mut pe_tl: Vec<usize> = Vec::new();
-        let mut pe_holders: Vec<Vec<f32>> = Vec::new();
-        let mut pe_idx: Vec<usize> = Vec::with_capacity(m.stacks.len());
-        for st in &m.stacks {
-            let tl = if st.ds == 1 { tc } else { (tc + st.ds - 1) / st.ds };
-            let idx = if let Some(i) = pe_tl.iter().position(|&x| x == tl) {
-                i
-            } else {
-                let np = 2 * tl - 1;
-                let mut pe = vec![0f32; np * pos_dim];
-                let chunk = 64 * pos_dim;
-                crate::par::chunks_mut(&mut pe, chunk, np * pos_dim * 16, |b, o| {
-                    for (i, row) in o.chunks_exact_mut(pos_dim).enumerate() {
-                        crate::model::rel_pe(
-                            (b * 64 + i) as f32 - (tl - 1) as f32,
-                            pos_dim,
-                            row,
-                        );
-                    }
-                });
-                pe_tl.push(tl);
-                pe_holders.push(pe);
-                pe_holders.len() - 1
-            };
-            pe_idx.push(idx);
-        }
-        Some((pe_holders, pe_idx))
+        let max_need = m
+            .stacks
+            .iter()
+            .map(|st| {
+                let tl = if st.ds == 1 { tc } else { (tc + st.ds - 1) / st.ds };
+                tl.saturating_sub(1)
+            })
+            .max()
+            .unwrap_or(0);
+        cache.ensure(max_need, pos_dim);
+        let cap = cache.cap;
+        let base = cache.rows.as_ptr();
+        Some(
+            m.stacks
+                .iter()
+                .map(|st| {
+                    let tl = if st.ds == 1 { tc } else { (tc + st.ds - 1) / st.ds };
+                    // Rows for v = -(tl - 1) ..= tl - 1 start at index cap - (tl - 1).
+                    unsafe { base.add((cap - (tl - 1)) * pos_dim) }
+                })
+                .collect(),
+        )
     }
 
     /// Start an encode asynchronously (the result is fetched with `finish`).
     pub(crate) fn encode_begin(&self, m: &Model, feats: &[f32], t: usize, lang: usize) -> bool {
-        let Some((pe_holders, pe_idx)) = self.encode_prepare(m, feats, t, lang) else {
+        let mut cache = self.pe.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pe_ptrs) = self.encode_prepare(m, feats, t, lang, &mut cache) else {
             return false;
         };
-        let pe_ptrs: Vec<*const f32> = pe_idx.iter().map(|&i| pe_holders[i].as_ptr()).collect();
         let r = unsafe {
             tinyasr_gpu_encode_begin(
                 self.ptr,
@@ -499,6 +535,9 @@ impl GpuEncoder {
                 m.stacks.len() as i32,
             )
         };
+        // `tinyasr_gpu_encode_begin` copies the positional encodings into the persistent pinned/device staging
+        // before returning, so the cache can be reused by the next encode immediately.
+        drop(cache);
         if r != 1 {
             if debug_enabled() {
                 eprintln!("tinyasr CUDA: encode begin failed: {}", gpu_error());

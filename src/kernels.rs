@@ -5106,7 +5106,8 @@ mod x86 {
     }
 
     /// Top-k values and indices of `v` (k <= out.len()), highest value first, ties by lowest index.
-    /// Modifies `v` temporarily and restores it.
+    /// Leaves `v` unchanged. Scans each vector once and only maintains candidates that beat the current k-th
+    /// threshold (most chunks are rejected by a single compare), instead of making k full passes over the logits.
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
     #[allow(unsafe_code)]
     pub unsafe fn top_k_avx512(v: &mut [f32], k: usize, out: &mut [(f32, u32)]) -> usize {
@@ -5114,89 +5115,81 @@ mod x86 {
         unsafe {
             let n = v.len();
             let kk = k.min(n).min(out.len()).min(16);
-            let ptr = v.as_mut_ptr();
-            let mut chosen: [(u32, f32); 16] = [(0, 0.0); 16];
-            let lane0 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-            let step64 = _mm512_set1_epi32(64);
-            let ninf = _mm512_set1_ps(f32::NEG_INFINITY);
-            for t in 0..kk {
-                let mut mv = [ninf; 4];
-                let mut mi = [_mm512_setzero_si512(); 4];
-                let mut cur = [lane0, _mm512_add_epi32(lane0, _mm512_set1_epi32(16)), _mm512_add_epi32(lane0, _mm512_set1_epi32(32)), _mm512_add_epi32(lane0, _mm512_set1_epi32(48))];
-                let mut i = 0;
-                while i + 64 <= n {
-                    for s in 0..4 {
-                        let x = _mm512_loadu_ps(ptr.add(i + 16 * s));
-                        let msk = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, mv[s]);
-                        mv[s] = _mm512_mask_mov_ps(mv[s], msk, x);
-                        mi[s] = _mm512_mask_mov_epi32(mi[s], msk, cur[s]);
-                        cur[s] = _mm512_add_epi32(cur[s], step64);
-                    }
-                    i += 64;
-                }
-                let mut best = f32::NEG_INFINITY;
-                let mut besti = usize::MAX;
-                let mut vals = [0f32; 16];
-                let mut idxs = [0i32; 16];
-                for s in 0..4 {
-                    _mm512_storeu_ps(vals.as_mut_ptr(), mv[s]);
-                    _mm512_storeu_si512(idxs.as_mut_ptr() as *mut _, mi[s]);
-                    for lane in 0..16 {
-                        let val = vals[lane];
-                        let idx = idxs[lane] as usize;
-                        if idx < n && (val > best || (val == best && idx < besti)) {
-                            best = val;
-                            besti = idx;
-                        }
-                    }
-                }
-                // remaining full chunks, then the scalar tail
-                let mut mvr = ninf;
-                let mut mir = _mm512_setzero_si512();
-                while i + 16 <= n {
-                    let x = _mm512_loadu_ps(ptr.add(i));
-                    let cv = _mm512_add_epi32(lane0, _mm512_set1_epi32(i as i32));
-                    let msk = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, mvr);
-                    mvr = _mm512_mask_mov_ps(mvr, msk, x);
-                    mir = _mm512_mask_mov_epi32(mir, msk, cv);
-                    i += 16;
-                }
-                if i > 0 {
-                    _mm512_storeu_ps(vals.as_mut_ptr(), mvr);
-                    _mm512_storeu_si512(idxs.as_mut_ptr() as *mut _, mir);
-                    for lane in 0..16 {
-                        let val = vals[lane];
-                        let idx = idxs[lane] as usize;
-                        if idx < n && (val > best || (val == best && idx < besti)) {
-                            best = val;
-                            besti = idx;
-                        }
-                    }
-                }
-                while i < n {
-                    let val = *ptr.add(i);
-                    if val > best {
-                        best = val;
-                        besti = i;
-                    }
-                    i += 1;
-                }
-                if besti == usize::MAX {
-                    break;
-                }
-                chosen[t] = (besti as u32, best);
-                *ptr.add(besti) = f32::NEG_INFINITY;
+            if kk == 0 {
+                return 0;
             }
-            let mut cnt = 0;
-            for t in 0..kk {
-                if chosen[t].0 as usize >= n {
-                    break;
-                }
-                out[t] = (chosen[t].1, chosen[t].0);
-                *ptr.add(chosen[t].0 as usize) = chosen[t].1;
-                cnt += 1;
+            struct Top {
+                vals: [f32; 16],
+                idxs: [u32; 16],
+                cnt: usize,
+                kk: usize,
+                thresh: f32,
             }
-            cnt
+            impl Top {
+                #[inline(always)]
+                fn push(&mut self, val: f32, idx: u32) {
+                    if !(val > self.thresh) {
+                        return;
+                    }
+                    // Sorted by (value desc, index asc); indices arrive increasing, so equal values keep the older
+                    // one first and a full list ignores a later value equal to its threshold.
+                    let mut pos = 0usize;
+                    while pos < self.cnt && self.vals[pos] >= val {
+                        pos += 1;
+                    }
+                    let slot = if self.cnt < self.kk {
+                        self.cnt += 1;
+                        self.cnt - 1
+                    } else {
+                        if pos >= self.kk {
+                            return;
+                        }
+                        self.kk - 1
+                    };
+                    let mut j = slot;
+                    while j > pos {
+                        self.vals[j] = self.vals[j - 1];
+                        self.idxs[j] = self.idxs[j - 1];
+                        j -= 1;
+                    }
+                    self.vals[pos] = val;
+                    self.idxs[pos] = idx;
+                    if self.cnt == self.kk {
+                        self.thresh = self.vals[self.kk - 1];
+                    }
+                }
+            }
+            let mut top = Top {
+                vals: [f32::NEG_INFINITY; 16],
+                idxs: [0; 16],
+                cnt: 0,
+                kk,
+                thresh: f32::NEG_INFINITY,
+            };
+            let ptr = v.as_ptr();
+            let mut i = 0usize;
+            let mut vt = _mm512_set1_ps(top.thresh);
+            while i + 16 <= n {
+                let x = _mm512_loadu_ps(ptr.add(i));
+                let mut msk = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, vt);
+                if msk != 0 {
+                    while msk != 0 {
+                        let lane = msk.trailing_zeros() as usize;
+                        msk &= msk - 1;
+                        top.push(*ptr.add(i + lane), (i + lane) as u32);
+                    }
+                    vt = _mm512_set1_ps(top.thresh);
+                }
+                i += 16;
+            }
+            while i < n {
+                top.push(*ptr.add(i), i as u32);
+                i += 1;
+            }
+            for t in 0..top.cnt {
+                out[t] = (top.vals[t], top.idxs[t]);
+            }
+            top.cnt
         }
     }
 
@@ -6816,3 +6809,57 @@ mod tests {
     }
 }
 
+
+#[cfg(all(test, feature = "std"))]
+mod topk_tests {
+    use super::*;
+
+    fn reference(v: &[f32], k: usize) -> Vec<(f32, u32)> {
+        let kk = k.min(v.len()).min(16);
+        let mut work = v.to_vec();
+        let mut out = Vec::new();
+        for _ in 0..kk {
+            let mut best = f32::NEG_INFINITY;
+            let mut besti = usize::MAX;
+            for (i, &val) in work.iter().enumerate() {
+                if val > best {
+                    best = val;
+                    besti = i;
+                }
+            }
+            if besti == usize::MAX {
+                break;
+            }
+            out.push((best, besti as u32));
+            work[besti] = f32::NEG_INFINITY;
+        }
+        out
+    }
+
+    #[test]
+    fn top_k_matches_reference() {
+        let mut seed = 123u64;
+        for &n in &[0usize, 1, 15, 16, 17, 64, 1056] {
+            for &k in &[1usize, 4, 16, 32] {
+                for mode in 0..4 {
+                    let mut v: Vec<f32> = (0..n)
+                        .map(|i| {
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            let base = (seed >> 40) as f32 / 16777216.0;
+                            match mode {
+                                0 => base,
+                                1 => (base * 8.0).floor(), // many ties
+                                2 => if i % 7 == 0 { f32::NAN } else { base },
+                                _ => if i % 11 == 0 { f32::NEG_INFINITY } else { base },
+                            }
+                        })
+                        .collect();
+                    let want = reference(&v, k);
+                    let mut out = [(0f32, 0u32); 32];
+                    let cnt = top_k(&mut v, k, &mut out);
+                    assert_eq!(&out[..cnt], &want[..], "n={n} k={k} mode={mode}");
+                }
+            }
+        }
+    }
+}

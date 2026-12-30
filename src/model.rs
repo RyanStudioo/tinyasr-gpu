@@ -1311,6 +1311,42 @@ impl IhCache {
     }
 }
 
+/// Stateless decoder outputs by language and decoder context (no LSTM): the same last tokens give the same output.
+/// Bounded; cleared when full (results are still identical, just recomputed).
+#[cfg(feature = "std")]
+struct DecCache {
+    maps: Vec<std::collections::HashMap<Box<[u32]>, Vec<f32>>>,
+    entries: usize,
+}
+
+#[cfg(feature = "std")]
+impl DecCache {
+    const CAP: usize = 4096;
+
+    fn new() -> DecCache {
+        DecCache { maps: Vec::new(), entries: 0 }
+    }
+
+    fn get(&self, lang: usize, ctx: &[u32]) -> Option<&[f32]> {
+        self.maps.get(lang)?.get(ctx).map(|v| v.as_slice())
+    }
+
+    fn put(&mut self, lang: usize, ctx: &[u32], out: &[f32]) {
+        if self.entries >= Self::CAP {
+            self.maps.iter_mut().for_each(|m| m.clear());
+            self.entries = 0;
+        }
+        if self.maps.len() <= lang {
+            self.maps.resize_with(lang + 1, Default::default);
+        }
+        let map = &mut self.maps[lang];
+        if !map.contains_key(ctx) {
+            self.entries += 1;
+        }
+        map.insert(Box::from(ctx), out.to_vec());
+    }
+}
+
 /// Most zero-duration tokens on one frame in TDT greedy before it is forced on (the server scorer's max_sym).
 const TDT_MAX_SYM: usize = 5;
 
@@ -1360,6 +1396,8 @@ pub struct Model {
     pub(crate) pos_dim: usize,
     #[cfg(all(feature = "std", feature = "cuda"))]
     pub(crate) gpu: Option<crate::cuda::GpuEncoder>,
+    #[cfg(feature = "std")]
+    dec_cache: std::sync::Mutex<DecCache>,
     pub left: usize,
     pub chunk: usize,
     pub pieces: Vec<String>,
@@ -1824,6 +1862,8 @@ impl Model {
             vad_off,
             #[cfg(all(feature = "std", feature = "cuda"))]
             gpu: None,
+            #[cfg(feature = "std")]
+            dec_cache: std::sync::Mutex::new(DecCache::new()),
         };
         #[cfg(all(feature = "std", feature = "cuda"))]
         {
@@ -1959,19 +1999,42 @@ impl Model {
             return;
         }
         let d = self.dec_dim;
+        // Update the context first (common to both decoder paths and to the cache key).
+        for (dec, &id) in decs.iter_mut().zip(ids) {
+            if dec.ctx.len() == self.context {
+                dec.ctx.copy_within(1.., 0);
+                let last = dec.ctx.len() - 1;
+                dec.ctx[last] = id;
+            } else {
+                dec.ctx.push(id);
+            }
+        }
+        #[cfg(feature = "std")]
+        let cacheable = self.lstm.is_none() && n <= 64;
+        #[cfg(feature = "std")]
+        let mut cache_hits = 0u64;
+        #[cfg(feature = "std")]
+        if cacheable {
+            let cache = self.dec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (b, dec) in decs.iter_mut().enumerate() {
+                if let Some(out) = cache.get(dec.lang, &dec.ctx) {
+                    if dec.out.len() != out.len() {
+                        dec.out.resize(out.len(), 0.0);
+                    }
+                    dec.out.copy_from_slice(out);
+                    cache_hits |= 1u64 << b;
+                }
+            }
+            if cache_hits.count_ones() as usize == n {
+                return;
+            }
+        }
         let mut scratch_ys = false;
         let mut ys: Vec<f32> = if let Some(c2) = &self.dec_conv2 {
             // Batch c2.lin_in and c2.lin_out across all `n` hypotheses instead of running m=1 per hypothesis.
             let mut dws = vec![0.0f32; n * d];
             let mut last_h1s = vec![0.0f32; n * d];
-            for (b, (dec, &id)) in decs.iter_mut().zip(ids).enumerate() {
-                if dec.ctx.len() == self.context {
-                    dec.ctx.copy_within(1.., 0);
-                    let last = dec.ctx.len() - 1;
-                    dec.ctx[last] = id;
-                } else {
-                    dec.ctx.push(id);
-                }
+            for (b, dec) in decs.iter_mut().enumerate() {
                 self.decoder_conv2_pre(&dec.ctx, c2, &mut dws[b * d..(b + 1) * d], &mut last_h1s[b * d..(b + 1) * d]);
             }
             let vg = c2.lin_in.apply(&dws, n);
@@ -2000,13 +2063,7 @@ impl Model {
             let mut ys = core::mem::take(&mut ihc.ys_scratch);
             ys.clear();
             ys.reserve(n * d);
-            for (dec, &id) in decs.iter_mut().zip(ids) {
-                if dec.ctx.len() == c {
-                    dec.ctx.copy_within(1.., 0);
-                    dec.ctx[c - 1] = id;
-                } else {
-                    dec.ctx.push(id);
-                }
+            for dec in decs.iter_mut() {
                 let ctx = &dec.ctx[dec.ctx.len() - c..];
                 for (idx, &tok) in ctx.iter().enumerate() {
                     self.dec_emb.row_into(tok, &mut rows[idx * d..(idx + 1) * d]);
@@ -2100,6 +2157,17 @@ impl Model {
         if scratch_ys {
             ihc.ys_scratch = ys;
         }
+        #[cfg(feature = "std")]
+        if cacheable {
+            let mut cache = self.dec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (b, dec) in decs.iter().enumerate() {
+                if cache_hits & (1u64 << b) == 0 {
+                    cache.put(dec.lang, &dec.ctx, &dec.out);
+                }
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = (n, ids, ihc);
     }
 
     /// Joiner hidden of every hypothesis at encoder frame i (rows), from the projected encoder output `ep`.
@@ -2126,8 +2194,26 @@ impl Model {
         }
         if let Some(l) = &self.lstm {
             l.step(&self.dec_emb.row(id), &mut dec.h, &mut dec.c);
+            dec.out = self.decoder_out(&dec.ctx, &dec.h, dec.lang);
+            return;
+        }
+        #[cfg(feature = "std")]
+        {
+            let cache = self.dec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(out) = cache.get(dec.lang, &dec.ctx) {
+                if dec.out.len() != out.len() {
+                    dec.out.resize(out.len(), 0.0);
+                }
+                dec.out.copy_from_slice(out);
+                return;
+            }
         }
         dec.out = self.decoder_out(&dec.ctx, &dec.h, dec.lang);
+        #[cfg(feature = "std")]
+        {
+            let mut cache = self.dec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.put(dec.lang, &dec.ctx, &dec.out);
+        }
     }
 
     /// Make `dec` decode for `lang` (its decoder output carries the language vector; a stream may switch language).
@@ -2327,35 +2413,73 @@ impl Model {
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
         let jd = self.joiner.enc.n();
         let mut hrows: Vec<f32> = vec![0.0; beam * jd];
+        // Without an LSTM, a hypothesis' decoder output depends only on its language and last `context` tokens.
+        // Several beam hypotheses often share that state; compute their shared joiner logits/top-k once.
+        let groupable = self.lstm.is_none() && ctx.is_none() && beam <= 16;
+        let mut group_of = vec![0usize; beam];
+        let mut reps: Vec<usize> = Vec::with_capacity(beam);
+        let mut g_top: [([(f32, u32); 16], usize, f32); 16] = core::array::from_fn(|_| ([(0.0f32, 0u32); 16], 0, 0.0));
         for i in 0..t {
             cand.clear();
             let nh = hyps.len();
-            hrows.resize(nh * jd, 0.0);
-            for (hi, hy) in hyps.iter().enumerate() {
-                let (hr, e) = (&mut hrows[hi * jd..(hi + 1) * jd], &ep[i * jd..(i + 1) * jd]);
+            reps.clear();
+            if groupable {
+                for (hi, hy) in hyps.iter().enumerate() {
+                    let g = reps.iter().position(|&r| {
+                        let o = &hyps[r];
+                        o.dec.lang == hy.dec.lang && o.dec.ctx == hy.dec.ctx
+                    });
+                    match g {
+                        Some(g) => group_of[hi] = g,
+                        None => {
+                            group_of[hi] = reps.len();
+                            reps.push(hi);
+                        }
+                    }
+                }
+            } else {
+                for hi in 0..nh {
+                    group_of[hi] = hi;
+                    reps.push(hi);
+                }
+            }
+            let nu = reps.len();
+            hrows.resize(nu * jd, 0.0);
+            for (g, &hi) in reps.iter().enumerate() {
+                let hy = &hyps[hi];
+                let (hr, e) = (&mut hrows[g * jd..(g + 1) * jd], &ep[i * jd..(i + 1) * jd]);
                 crate::kernels::vector(#[inline(always)] || hr.iter_mut().zip(e).zip(&hy.dec.out).for_each(|((v, e), o)| *v = tanh(e + o)));
             }
             #[cfg(feature = "std")]
             let _pt = crate::prof::Timer::start(10);
-            let lg = out.apply(&hrows, nh);
+            let lg = out.apply(&hrows[..nu * jd], nu);
             #[cfg(feature = "std")]
             drop(_pt);
-            let vn = lg.len() / nh;
+            let vn = lg.len() / nu;
             let mut lg = lg;
             if ctx.is_none() && beam <= 16 {
-                let mut top = [(0f32, 0u32); 16];
-                for (hi, hy) in hyps.iter().enumerate() {
-                    let logit = &mut lg[hi * vn..(hi + 1) * vn];
+                for g in 0..nu {
+                    let logit = &mut lg[g * vn..(g + 1) * vn];
+                    let mut top = [(0f32, 0u32); 16];
                     let cnt = crate::kernels::top_k(logit, beam, &mut top);
+                    let lse = if cnt == 0 {
+                        0.0
+                    } else {
+                        let m = top[0].0;
+                        #[cfg(feature = "std")]
+                        let _pt = crate::prof::Timer::start(12);
+                        let lse = crate::kernels::log_sum_exp(logit, m);
+                        #[cfg(feature = "std")]
+                        drop(_pt);
+                        lse
+                    };
+                    g_top[g] = (top, cnt, lse);
+                }
+                for (hi, hy) in hyps.iter().enumerate() {
+                    let (top, cnt, lse) = g_top[group_of[hi]];
                     if cnt == 0 {
                         continue;
                     }
-                    let m = top[0].0;
-                    #[cfg(feature = "std")]
-                    let _pt = crate::prof::Timer::start(12);
-                    let lse = crate::kernels::log_sum_exp(logit, m);
-                    #[cfg(feature = "std")]
-                    drop(_pt);
                     for &(v, kk) in &top[..cnt] {
                         let k = kk as usize;
                         let score = hy.logp + v - lse;
@@ -2370,7 +2494,7 @@ impl Model {
                 }
             } else {
                 for (hi, hy) in hyps.iter().enumerate() {
-                    let logit = &lg[hi * vn..(hi + 1) * vn];
+                    let logit = &lg[group_of[hi] * vn..(group_of[hi] + 1) * vn];
                     let m = logit.iter().cloned().fold(f32::MIN, f32::max);
                     #[cfg(feature = "std")]
                     let _pt = crate::prof::Timer::start(12);
