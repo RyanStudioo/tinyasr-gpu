@@ -19,6 +19,9 @@ tinyasr = { path = "../.." }
 [features]
 default = []
 cuda = ["tinyasr/cuda"]
+# Module-name variants used by the tinyasr-cuda-cuXX distributions.
+cu12 = ["cuda"]
+cu13 = ["cuda"]
 
 [profile.release]
 lto = "thin"

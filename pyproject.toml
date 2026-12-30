@@ -15,10 +15,21 @@ dependencies = [
     "av>=14",
     "platformdirs>=4",
 ]
+
 classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
+]
+
+[project.optional-dependencies]
+# Optional prebuilt CUDA backends. Each variant package provides an extra
+# extension module (_native_cuda12 / _native_cuda13) selected by tinyasr_cuda.
+cu12 = [
+    "tinyasr-cuda-cu12==0.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+cu13 = [
+    "tinyasr-cuda-cu13==0.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [project.scripts]

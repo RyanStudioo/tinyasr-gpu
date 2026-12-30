@@ -166,6 +166,42 @@ pub fn version() -> u32 {
     10
 }
 
+/// Whether this build includes the CUDA full-context encoder.
+pub fn cuda_built() -> bool {
+    cfg!(all(feature = "std", feature = "cuda"))
+}
+
+/// CUDA toolkit version (`major.minor`) used to compile the CUDA kernels, if built with CUDA.
+pub fn cuda_build_toolkit() -> Option<&'static str> {
+    #[cfg(all(feature = "std", feature = "cuda"))]
+    {
+        option_env!("TINYASR_CUDA_BUILD_TOOLKIT")
+    }
+    #[cfg(not(all(feature = "std", feature = "cuda")))]
+    {
+        None
+    }
+}
+
+/// Architectures compiled into the CUDA fatbin (for example `sm_89`, `compute_80`).
+pub fn cuda_build_archs() -> Vec<&'static str> {
+    #[cfg(all(feature = "std", feature = "cuda"))]
+    {
+        option_env!("TINYASR_CUDA_BUILD_ARCHS")
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(all(feature = "std", feature = "cuda")))]
+    {
+        Vec::new()
+    }
+}
+
 /// The place of the one language to recognize in among a model's `codes`. `lang` is one of the codes (any case, `_` or
 /// `-`), or a plain language whose variants the model has ("uz": the first of "uz-Latn", "uz-Cyrl"; what tinylid says
 /// for them). Anything else is an error that says what to do: no language (even if the model has a single one), or a

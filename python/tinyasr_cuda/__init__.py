@@ -16,14 +16,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import _audio, _models
+from . import _audio, _backend, _models
+from ._cuda_info import cuda_info
 
-try:
-    from . import _native
-except ImportError as exc:  # pragma: no cover - happens only for unbuilt source checkouts
-    raise ImportError(
-        "tinyasr_cuda native extension is not built; install a wheel or run `maturin develop`"
-    ) from exc
+# The selected native extension: CPU `_native`, an optional `_native_cuda12`/`_native_cuda13`
+# backend wheel, or a locally built CUDA-enabled `_native`.
+_native = _backend.native
 
 __all__ = [
     "Commit",
@@ -35,6 +33,7 @@ __all__ = [
     "Stream",
     "StreamLimitError",
     "Word",
+    "cuda_info",
     "engine_version",
 ]
 

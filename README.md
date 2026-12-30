@@ -172,14 +172,40 @@ The test compares the GPU encoder against the CPU reference on a deterministic f
 
 ### Python Library
 
-The repository builds a PyO3 + maturin Python package, `tinyasr-cuda` (import name `tinyasr_cuda`), with CPU and optional CUDA wheels:
+The repository builds a PyO3 + maturin Python package family: the base `tinyasr-cuda` distribution (import name `tinyasr_cuda`, CPU extension `_native`) plus optional prebuilt CUDA backend distributions `tinyasr-cuda-cu12` and `tinyasr-cuda-cu13` (extensions `_native_cuda12` / `_native_cuda13`):
 
-- PyO3 extension in `bindings/python/` over the Rust API, built with maturin (`pyproject.toml`).
-- High-level package in `python/tinyasr_cuda/`: `Model`, `Stream`, `Result`, `Word`, `Partial`, `Commit`, model download/cache (`_models.py`, `models.json`), audio decoding (`_audio.py` using ffmpeg or PyAV), and a CLI.
+- PyO3 extension in `bindings/python/` over the Rust API, built with maturin (`pyproject.toml` for the base wheel, `variants/cu12/` and `variants/cu13/` for the CUDA variants).
+- High-level package in `python/tinyasr_cuda/`: `Model`, `Stream`, `Result`, `Word`, `Partial`, `Commit`, model download/cache (`_models.py`, `models.json`), audio decoding (`_audio.py` using ffmpeg or PyAV), backend selection (`_backend.py`), diagnostics (`_cuda_info.py`), and a CLI.
 - Models are downloaded from the pinned URLs in `python/tinyasr_cuda/models.json`, verified by size + SHA-256, and cached (default under the platform user cache directory). Local `.tzf`/`.tzf.gz` and `.onnx`/`.onnx.gz` files can be passed instead; `offline=True` disables downloads.
-- `Model(..., cuda=True)` uses the CUDA full-context encoder when the wheel was built with `--features cuda` and a supported GPU is present (`Ampere+`, ~1 GiB free VRAM); otherwise it falls back to CPU (`model.cuda_active` reports which path is active). `cuda=False` and `TINYASR_CUDA=0` force CPU.
+- `Model(..., cuda=True)` uses the CUDA full-context encoder when the selected backend was built with `--features cuda` and a supported GPU is present (`Ampere+`, ~1 GiB free VRAM); otherwise it falls back to CPU (`model.cuda_active` reports which path is active). `cuda=False` and `TINYASR_CUDA=0` force CPU.
 
-**Automatic Python install (no flags needed):** `pip install .` / `uv build` now run a small PEP 517 detection backend (`_tinyasr_build.py`) before calling maturin:
+**Installing from PyPI (prebuilt wheels):**
+
+```bash
+pip install tinyasr-cuda                    # CPU-only base wheel (small)
+pip install "tinyasr-cuda[cu12]"            # + CUDA 12 backend (built with CUDA 12.8)
+pip install "tinyasr-cuda[cu13]"            # + CUDA 13 backend (built with CUDA 13.0)
+```
+
+The CUDA extras only install prebuilt Linux x86_64 wheels (the environment markers skip them
+elsewhere); users never need the CUDA toolkit, only a compatible NVIDIA driver. Each variant
+wheel embeds a static `libcudart` and a portable fatbin (`sm_80` through `sm_120` plus PTX
+`compute_80`), so one wheel covers all Ampere-or-newer GPUs. The `cu13` build requires a
+newer driver (CUDA 13 / r580+); `cu12` works with CUDA 12-era drivers. At runtime
+`tinyasr_cuda` selects the newest installed CUDA backend automatically (or use
+`TINYASR_CUDA_VARIANT=cpu|cu12|cu13` to force one):
+
+```bash
+tinyasr-cuda doctor          # selected backend, build toolkit/archs, driver/GPU status
+tinyasr-cuda doctor --json
+```
+
+`doctor` reports the selected module, whether the wheel was built with CUDA, the toolkit and
+fatbin architectures, driver CUDA capability, each GPU's compute capability, and whether
+CUDA is usable or the CPU fallback will be used. `tinyasr_cuda.cuda_info()` returns the same
+information as a dictionary.
+
+**Local / source installs (no prebuilt extras):** `pip install .` / `uv build` run a small PEP 517 detection backend (`_tinyasr_build.py`) before calling maturin to build the base `_native` extension:
 
 - On a machine with an NVIDIA GPU (`compute capability >= 8.0`) and a compatible `nvcc`, it automatically enables the `cuda` feature, targets the detected GPU(s), and links `libcudart_static` so the resulting wheel only needs the host driver.
 - On a machine without a supported GPU/toolkit (or on macOS) it builds the CPU-only wheel automatically.
@@ -211,6 +237,13 @@ TINYASR_CUDA_STATIC=1 \
   uvx maturin build --release --features cuda --out dist
 ```
 
+The `tinyasr-cuda-cu12` / `tinyasr-cuda-cu13` variant wheels are built from `variants/cu12/` and
+`variants/cu13/` (their `pyproject.toml` sets the module name and Cargo feature; the same
+`TINYASR_CUDA_*` environment variables select the toolkit and architectures). The GitHub Actions
+`release.yml` workflow builds all base/variant wheels and the sdist on tag pushes, validates the
+backend selection, and publishes via PyPI trusted publishing. Bump all three distribution versions
+together; `python scripts/check_python_versions.py --expected v0.1.0` verifies they match.
+
 For development, `uvx maturin develop --release` (or `--features cuda` with the CUDA env vars above) installs the extension into the active virtual environment. Install a built wheel with `pip install dist/tinyasr_cuda-*.whl`.
 
 Build-time environment overrides: `TINYASR_BUILD_CUDA=auto|0|1`, `TINYASR_CUDA=0`, `TINYASR_NVCC`, `CUDA_HOME`/`CUDA_PATH`, `TINYASR_CUDA_ARCH`, `TINYASR_CUDA_ARCHS`, `TINYASR_CUDA_STATIC`, `TINYASR_NVIDIA_SMI`.
@@ -238,6 +271,7 @@ CLI:
 
 ```bash
 tinyasr-cuda models
+tinyasr-cuda doctor
 tinyasr-cuda transcribe lecture.mp3 --model en-fa --language en --json
 tinyasr-cuda stream --model en-fa --language en < audio.pcm   # raw 16 kHz mono s16le on stdin
 ```

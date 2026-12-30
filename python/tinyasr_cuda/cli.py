@@ -7,7 +7,8 @@ import json
 import sys
 
 from . import Commit, Model, Partial, StreamLimitError, Stream, Word
-from . import _models, _native
+from . import _backend, _models
+from ._cuda_info import cuda_info, format_cuda_info
 
 
 def _word_dict(word: Word) -> dict:
@@ -36,6 +37,15 @@ def _cmd_models(args: argparse.Namespace) -> int:
         for model_id in _models.MODEL_IDS:
             asset = _models._ASSETS[model_id]
             print(f"{model_id}\t{asset['size'] / (1024 * 1024):.1f} MiB")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    info = cuda_info()
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(format_cuda_info(info))
     return 0
 
 
@@ -74,7 +84,7 @@ def _cmd_stream(args: argparse.Namespace) -> int:
         cuda=not args.cpu,
     )
     stream = model.stream(language=args.language, beam=args.beam, low_cpu=args.low_cpu)
-    remaining = _native._STREAM_MAX_BYTES
+    remaining = _backend.native._STREAM_MAX_BYTES
     truncated = False
     try:
         stdin = sys.stdin.buffer
@@ -112,6 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     models = sub.add_parser("models", help="list available model IDs")
     models.add_argument("--json", action="store_true")
     models.set_defaults(func=_cmd_models)
+
+    doctor = sub.add_parser(
+        "doctor",
+        help="report the selected backend, CUDA build, and GPU/driver status",
+    )
+    doctor.add_argument("--json", action="store_true")
+    doctor.set_defaults(func=_cmd_doctor)
 
     def common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--model", required=True, help="model ID (e.g. en-fa) or local .tzf/.tzf.gz path")

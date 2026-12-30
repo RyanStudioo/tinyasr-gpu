@@ -15,6 +15,9 @@ Integration tests need a decompressed model and VAD file:
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import unittest
 from pathlib import Path
@@ -41,6 +44,27 @@ class ManifestTests(unittest.TestCase):
     def test_stream_limit_error_is_exposed(self) -> None:
         self.assertTrue(issubclass(StreamLimitError, ValueError))
         self.assertGreater(tinyasr_cuda.engine_version(), 0)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_cuda_info(self) -> None:
+        info = tinyasr_cuda.cuda_info()
+        self.assertIn(info["variant"], {"cpu", "local", "cu12", "cu13"})
+        self.assertIsInstance(info["cuda_built"], bool)
+        self.assertTrue(info["backend_module"].startswith("_native"))
+        self.assertIsInstance(info["installed"], list)
+        self.assertIsInstance(info["devices"], list)
+        self.assertIn("reason", info)
+
+    def test_doctor_json(self) -> None:
+        from tinyasr_cuda import cli
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(["doctor", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["backend_module"], tinyasr_cuda._backend.selected_module)
 
 
 @unittest.skipUnless(

@@ -191,12 +191,33 @@ fn engine_version() -> u32 {
     tinyasr::version()
 }
 
+#[cfg(all(feature = "cu12", feature = "cu13"))]
+compile_error!("enable at most one of the `cu12` and `cu13` features");
+
+fn variant_name() -> &'static str {
+    if cfg!(feature = "cu13") {
+        "cu13"
+    } else if cfg!(feature = "cu12") {
+        "cu12"
+    } else if cfg!(feature = "cuda") {
+        "local"
+    } else {
+        "cpu"
+    }
+}
+
 #[pymodule(gil_used = true)]
+#[cfg_attr(feature = "cu12", pyo3(name = "_native_cuda12"))]
+#[cfg_attr(feature = "cu13", pyo3(name = "_native_cuda13"))]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeModel>()?;
     m.add_class::<NativeStream>()?;
     m.add_function(wrap_pyfunction!(engine_version, m)?)?;
     m.add("StreamLimitError", m.py().get_type::<StreamLimitError>())?;
     m.add("_STREAM_MAX_BYTES", stream::MAX_STREAM_BYTES)?;
+    m.add("cuda_built", tinyasr::cuda_built())?;
+    m.add("variant", variant_name())?;
+    m.add("cuda_toolkit", tinyasr::cuda_build_toolkit())?;
+    m.add("cuda_archs", tinyasr::cuda_build_archs())?;
     Ok(())
 }

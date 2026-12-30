@@ -41,6 +41,22 @@ fn main() {
     let plan = build_plan(explicit_single.as_deref(), explicit_multi.as_deref());
     let nvcc = &plan.nvcc;
 
+    // Record build metadata so the Python package can report its CUDA build.
+    let mut arch_labels: Vec<String> = Vec::new();
+    for flag in &plan.flags {
+        if let Some(rest) = flag.strip_prefix("-gencode=arch=compute_") {
+            if let Some((_, code)) = rest.split_once(",code=") {
+                arch_labels.push(code.to_string());
+            }
+        } else if let Some(arch) = flag.strip_prefix("-arch=") {
+            arch_labels.push(arch.to_string());
+        }
+    }
+    arch_labels.sort();
+    arch_labels.dedup();
+    println!("cargo:rustc-env=TINYASR_CUDA_BUILD_TOOLKIT={}", plan.nvcc.version_str());
+    println!("cargo:rustc-env=TINYASR_CUDA_BUILD_ARCHS={}", arch_labels.join(","));
+
     let cu = PathBuf::from("cuda/tinyasr_cuda.cu");
     let obj = out_dir.join("tinyasr_cuda.o");
     let lib = out_dir.join("libtinyasr_cuda.a");
