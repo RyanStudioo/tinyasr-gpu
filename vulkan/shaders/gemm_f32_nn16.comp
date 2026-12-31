@@ -1,0 +1,94 @@
+layout(local_size_x = 4, local_size_y = 32, local_size_z = 1) in;
+
+// Narrow-n f32 GEMM for attention value projections (n <= 16 per head).
+// 64x16 output tile, BK=16, 128 threads each computing 2x4 outputs.
+// Columns are interleaved across the 4 lx threads to avoid shared bank conflicts.
+// bindings: 0 A, 1 B, 2 C, 3 mul, 4 (unused), 5 (unused)
+layout(set = 0, binding = 0) buffer BA { float A[]; };
+layout(set = 0, binding = 1) buffer BB { float B[]; };
+layout(set = 0, binding = 2) buffer BC { float C[]; };
+layout(set = 0, binding = 3) buffer BMul { float mul[]; };
+
+shared float sA[64][17];
+shared float sB[16][17];
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 4 + lx;
+    int tile_m = int(gl_WorkGroupID.y) * 64;
+    int tile_n = int(gl_WorkGroupID.x) * 16;
+    int h = int(gl_WorkGroupID.z);
+
+    int lda = pc.v[0], ldb = pc.v[1], boff = pc.v[2], ldc = pc.v[3], coff = pc.v[4];
+    int m = pc.v[5], n = pc.v[6], k = pc.v[7];
+    int abatch_off = pc.v[8], bbatch_off = pc.v[9], cbatch_off = pc.v[10];
+    int mul_stride = pc.v[11], mul_off = pc.v[12], has_mul = pc.v[13], batch = pc.v[14];
+    if (h >= batch) return;
+
+    int local_r = ly * 2;
+    int rowbase = tile_m + local_r;
+    int colbase = tile_n + lx;
+    int abase_h = h * abatch_off;
+    int bbase_col = boff + h * bbatch_off;
+
+    float acc[2][4];
+    for (int r = 0; r < 2; ++r)
+        for (int q = 0; q < 4; ++q)
+            acc[r][q] = 0.0;
+
+    for (int k0 = 0; k0 < k; k0 += 16) {
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            int idx = tid + it * 128;
+            int lr = idx >> 4;
+            int kk = idx & 15;
+            int gr = tile_m + lr;
+            int gk = k0 + kk;
+            float va = 0.0;
+            if (gr < m && gk < k) va = A[abase_h + gr * lda + gk];
+            sA[lr][kk] = va;
+        }
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int idx = tid + it * 128;
+            int lk = idx >> 4;
+            int lc = idx & 15;
+            int gcol = tile_n + lc;
+            int gk2 = k0 + lk;
+            float vb = 0.0;
+            if (gcol < n && gk2 < k) vb = B[gk2 * ldb + bbase_col + gcol];
+            sB[lk][lc] = vb;
+        }
+        barrier();
+        for (int kk = 0; kk < 16; ++kk) {
+            float a0 = sA[local_r + 0][kk];
+            float a1 = sA[local_r + 1][kk];
+            float b0 = sB[kk][lx + 0];
+            float b1 = sB[kk][lx + 4];
+            float b2 = sB[kk][lx + 8];
+            float b3 = sB[kk][lx + 12];
+            acc[0][0] = fma(a0, b0, acc[0][0]);
+            acc[0][1] = fma(a0, b1, acc[0][1]);
+            acc[0][2] = fma(a0, b2, acc[0][2]);
+            acc[0][3] = fma(a0, b3, acc[0][3]);
+            acc[1][0] = fma(a1, b0, acc[1][0]);
+            acc[1][1] = fma(a1, b1, acc[1][1]);
+            acc[1][2] = fma(a1, b2, acc[1][2]);
+            acc[1][3] = fma(a1, b3, acc[1][3]);
+        }
+        barrier();
+    }
+
+    for (int r = 0; r < 2; ++r) {
+        int row = rowbase + r;
+        if (row >= m) continue;
+        for (int q = 0; q < 4; ++q) {
+            int col = colbase + q * 4;
+            if (col >= n) continue;
+            float v = acc[r][q];
+            if (has_mul != 0) v *= mul[row * mul_stride + mul_off + col];
+            C[row * ldc + coff + h * cbatch_off + col] = v;
+        }
+    }
+}

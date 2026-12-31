@@ -1,0 +1,97 @@
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Long-context variant (2048 < tk <= 4096): 256 threads x 16 cached scores.
+// bindings: 0 wts, 1 y, 2 p
+layout(set = 0, binding = 0) buffer BW { float wts[]; };
+layout(set = 0, binding = 1) buffer BY { float y[]; };
+layout(set = 0, binding = 2) buffer BP { float p[]; };
+
+shared float sh[256];
+shared float sy[64];
+
+void main() {
+    int wstride = pc.v[0], qdim = pc.v[1], heads = pc.v[2], pd = pc.v[3];
+    int t = pc.v[4], tk = pc.v[5], wpad = pc.v[6];
+    int rowid = int(gl_WorkGroupID.x);
+    int tid = int(gl_LocalInvocationID.x);
+    int h = rowid / t;
+    int i = rowid - h * t;
+    int rowbase = int(rowid) * int(wpad);
+    int ybase = int(i) * int(wstride);
+    int pqbase = ybase + int(2 * qdim + h * pd);
+
+    if (pd <= 64 && tid < pd) sy[tid] = y[pqbase + tid];
+    barrier();
+
+    int pdstride = heads * pd;
+    int pb0 = (t - 1 - i + tid) * pdstride + h * pd;
+    int pstep = 256 * pdstride;
+    float sv[16];
+    float lmax = -3.402823466e+38;
+    if (pd == 4) {
+        float y0 = sy[0], y1 = sy[1], y2 = sy[2], y3 = sy[3];
+        for (int e = 0; e < 16; ++e) {
+            int j = tid + e * 256;
+            if (j < tk) {
+                int pb = pb0 + e * pstep;
+                float v = wts[rowbase + j];
+                v = fma(y0, p[pb + 0], v);
+                v = fma(y1, p[pb + 1], v);
+                v = fma(y2, p[pb + 2], v);
+                v = fma(y3, p[pb + 3], v);
+                sv[e] = v;
+                if (v > lmax) lmax = v;
+            } else {
+                sv[e] = 0.0;
+            }
+        }
+    } else {
+        for (int e = 0; e < 16; ++e) {
+            int j = tid + e * 256;
+            if (j < tk) {
+                int pb = pb0 + e * pstep;
+                float v = wts[rowbase + j];
+                for (int c = 0; c < pd; ++c) {
+                    float yv = (pd <= 64) ? sy[c] : y[pqbase + c];
+                    v = fma(yv, p[pb + c], v);
+                }
+                sv[e] = v;
+                if (v > lmax) lmax = v;
+            } else {
+                sv[e] = 0.0;
+            }
+        }
+    }
+    sh[tid] = lmax;
+    barrier();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            float o = sh[tid + st];
+            if (o > sh[tid]) sh[tid] = o;
+        }
+        barrier();
+    }
+    float maxv = sh[0];
+    barrier();
+    float sum = 0.0;
+    for (int e = 0; e < 16; ++e) {
+        int j = tid + e * 256;
+        if (j < tk) {
+            float ev = d_fexp(sv[e] - maxv);
+            sv[e] = ev;
+            sum += ev;
+        }
+    }
+    barrier();
+    sh[tid] = sum;
+    barrier();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        barrier();
+    }
+    float inv = 1.0 / sh[0];
+    for (int e = 0; e < 16; ++e) {
+        int j = tid + e * 256;
+        if (j < tk) wts[rowbase + j] = sv[e] * inv;
+    }
+}
