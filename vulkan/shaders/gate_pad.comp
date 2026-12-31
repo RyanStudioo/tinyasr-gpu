@@ -1,0 +1,20 @@
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+// bindings: 0 z, 1 pad
+layout(set = 0, binding = 0) buffer BZ { float z[]; };
+layout(set = 0, binding = 1) buffer BP { float pad[]; };
+
+void main() {
+    int t = pc.v[0], d = pc.v[1], lp = pc.v[2];
+    int c = int(gl_WorkGroupID.x) * 64 + int(gl_LocalInvocationID.x);
+    int rr = int(gl_WorkGroupID.y) * 4 + int(gl_LocalInvocationID.y);
+    if (c >= d || rr >= t + 2 * lp) return;
+    int idx = rr * d + c;
+    if (rr < lp || rr >= lp + t) {
+        pad[idx] = 0.0;
+        return;
+    }
+    int r = rr - lp;
+    int zr = r * int(2 * d);
+    pad[idx] = z[zr + c] * d_sigmoid(z[zr + d + c]);
+}

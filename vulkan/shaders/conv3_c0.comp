@@ -1,0 +1,30 @@
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 x, 1 w, 2 bias, 3 out
+layout(set = 0, binding = 0) buffer BX { float x[]; };
+layout(set = 0, binding = 1) buffer BW { float w[]; };
+layout(set = 0, binding = 2) buffer BB { float bias[]; };
+layout(set = 0, binding = 3) buffer BO { float out_[]; };
+
+void main() {
+    int to = pc.v[1];
+    int has_bias = pc.v[2];
+    int p = int(gl_GlobalInvocationID.x);
+    if (p >= to * 80) return;
+    int i = p / 80;
+    int j = p - i * 80;
+    float xv[9];
+    for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 3; ++b) {
+            int ff = j + b - 1;
+            xv[a * 3 + b] = (ff >= 0 && ff < 80) ? x[(i + a) * 80 + ff] : 0.0;
+        }
+    }
+    for (int c = 0; c < 8; ++c) {
+        float acc = has_bias != 0 ? bias[c] : 0.0;
+        for (int kk = 0; kk < 9; ++kk) {
+            acc = fma(xv[kk], w[c * 9 + kk], acc);
+        }
+        out_[p * 8 + c] = d_swoosh_r(acc);
+    }
+}

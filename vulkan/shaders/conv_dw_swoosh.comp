@@ -1,0 +1,73 @@
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+// bindings: 0 pad, 1 causal_w, 2 causal_b, 3 chunk_w, 4 chunk_b, 5 scale,
+//           6 out, 7 qout (blocked packed activation), 8 sout (scales)
+layout(set = 0, binding = 0) buffer BP { float pad[]; };
+layout(set = 0, binding = 1) buffer BCW { float causal_w[]; };
+layout(set = 0, binding = 2) buffer BCB { float causal_b[]; };
+layout(set = 0, binding = 3) buffer BKW { float chunk_w[]; };
+layout(set = 0, binding = 4) buffer BKB { float chunk_b[]; };
+layout(set = 0, binding = 5) buffer BSC { float scale[]; };
+layout(set = 0, binding = 6) buffer BO { float out_[]; };
+layout(set = 0, binding = 7) buffer BQ { uint qout[]; };
+layout(set = 0, binding = 8) buffer BS { float sout[]; };
+
+shared float shmax[4][64];
+shared uint scode[4][64];
+
+void main() {
+    int t = pc.v[0], d = pc.v[1], kernel = pc.v[2], lp = pc.v[3];
+    int qflag = pc.v[4];
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int c = int(gl_WorkGroupID.x) * 64 + lx;
+    int r = int(gl_WorkGroupID.y) * 4 + ly;
+    bool valid = (c < d && r < t);
+    float val = 0.0;
+    if (valid) {
+        int halfk = lp + 1;
+        float a = causal_b[c];
+        for (int u = 0; u < halfk; ++u) {
+            a += causal_w[u * d + c] * pad[(r + u) * d + c];
+        }
+        float b = chunk_b[c];
+        int u0 = lp > r ? lp - r : 0;
+        int u1 = kernel < (t + lp - r) ? kernel : (t + lp - r);
+        for (int u = u0; u < u1; ++u) {
+            b += chunk_w[u * d + c] * pad[(r + u) * d + c];
+        }
+        int l = (t < kernel) ? r : (r < kernel ? r : -1);
+        int rr = (t < kernel) ? (kernel - t + r) : (r >= t - kernel ? r - (t - kernel) : -1);
+        float factor = 1.0;
+        if (l >= 0) factor += scale[l * d + c];
+        if (rr >= 0) factor += scale[(kernel + rr) * d + c];
+        val = d_swoosh_r(a + b * factor);
+    }
+    if (qflag == 0) {
+        if (valid) out_[r * d + c] = val;
+        return;
+    }
+
+    float mx = abs(val);
+    shmax[ly][lx] = valid ? mx : 0.0;
+    barrier();
+    for (int st = 32; st > 0; st >>= 1) {
+        if (lx < st && shmax[ly][lx + st] > shmax[ly][lx])
+            shmax[ly][lx] = shmax[ly][lx + st];
+        barrier();
+    }
+    float maxv = shmax[ly][0];
+    float inv = maxv > 0.0 ? 127.0 / maxv : 0.0;
+    scode[ly][lx] = uint(quant_round(val * inv) & 255);
+    barrier();
+    int grp = int(gl_WorkGroupID.x);
+    if (lx < 16 && r < t) {
+        int ww = lx;
+        int cb = ww * 4;
+        uint p = scode[ly][cb + 0] | (scode[ly][cb + 1] << 8) |
+                 (scode[ly][cb + 2] << 16) | (scode[ly][cb + 3] << 24);
+        int colword = grp * 16 + ww;
+        qout[((colword >> 3) * t + r) * 8 + (colword & 7)] = p;
+        if (lx == 0) sout[grp * t + r] = maxv / 127.0;
+    }
+}

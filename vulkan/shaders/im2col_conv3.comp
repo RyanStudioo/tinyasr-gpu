@@ -1,0 +1,29 @@
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 x, 1 col
+layout(set = 0, binding = 0) buffer BX { float x[]; };
+layout(set = 0, binding = 1) buffer BC { float col[]; };
+
+void main() {
+    int t = pc.v[0], f = pc.v[1], cin = pc.v[2], st = pc.v[3], sf = pc.v[4];
+    int pf = pc.v[5], to = pc.v[6], fo = pc.v[7];
+    int cols = 9 * cin;
+    int n = int(to) * int(fo) * int(cols);
+    int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= n) return;
+    int row = int(idx / cols);
+    int colidx = int(idx - int(row) * cols);
+    int i = row / fo;
+    int j = row - i * fo;
+    int tap = colidx / cin;
+    int ci = colidx - tap * cin;
+    int a = tap / 3;
+    int b = tap - a * 3;
+    int tt = i * st + a;
+    int ff = j * sf + b - pf;
+    float v = 0.0;
+    if (ff >= 0 && ff < f && tt >= 0 && tt < t) {
+        v = x[(tt * f + ff) * cin + ci];
+    }
+    col[idx] = v;
+}

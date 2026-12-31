@@ -1,0 +1,130 @@
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 x, 1 bias, 2 aux1 (orig or lang), 3 aux2 (bypass), 4 out,
+//           5 qout, 6 sout
+layout(set = 0, binding = 0) buffer BX { float x[]; };
+layout(set = 0, binding = 1) buffer BB { float bias[]; };
+layout(set = 0, binding = 2) buffer B1 { float aux1[]; };
+layout(set = 0, binding = 3) buffer B2 { float aux2[]; };
+layout(set = 0, binding = 4) buffer BO { float out_[]; };
+layout(set = 0, binding = 5) buffer BQ { uint qout[]; };
+layout(set = 0, binding = 6) buffer BS { float sout[]; };
+
+shared float sh[128];
+shared float shq[4][128];
+shared uint sq[8][16];
+
+void main() {
+    int rows = pc.v[0], d = pc.v[1];
+    float scale = intBitsToFloat(pc.v[2]);
+    int mode = pc.v[3];
+    int qflag = pc.v[4];
+    int r = int(gl_WorkGroupID.x);
+    int tid = int(gl_LocalInvocationID.x);
+    if (r >= rows) return;
+    int base = int(r) * int(d);
+    float sum = 0.0;
+    if (d <= 512) {
+        float xv[4];
+        for (int e = 0; e < 4; ++e) {
+            int c = tid + e * 128;
+            if (c < d) {
+                float xc = x[base + c];
+                xv[e] = xc;
+                float diff = xc - bias[c];
+                sum += diff * diff;
+            } else {
+                xv[e] = 0.0;
+            }
+        }
+        sh[tid] = sum;
+        barrier();
+        for (int st = 64; st > 0; st >>= 1) {
+            if (tid < st) sh[tid] += sh[tid + st];
+            barrier();
+        }
+        float ms = sh[0] * (1.0 / float(d));
+        float s = scale / sqrt(ms);
+        for (int e = 0; e < 4; ++e) {
+            int c = tid + e * 128;
+            if (c >= d) {
+                xv[e] = 0.0;
+                continue;
+            }
+            float nv = xv[e] * s;
+            float v;
+            if (mode == 0) {
+                v = nv;
+            } else if (mode == 1) {
+                float o = aux1[base + c];
+                v = o + (nv - o) * aux2[c];
+            } else {
+                v = nv + aux1[c];
+            }
+            out_[base + c] = v;
+            xv[e] = v;
+        }
+        if (qflag == 0) return;
+
+        sq[tid >> 4][tid & 15] = 0u;
+        for (int e = 0; e < 4; ++e) shq[e][tid] = abs(xv[e]);
+        barrier();
+        for (int st = 32; st > 0; st >>= 1) {
+            if ((tid & 63) < st) {
+                for (int e = 0; e < 4; ++e) {
+                    float o = shq[e][tid + st];
+                    if (o > shq[e][tid]) shq[e][tid] = o;
+                }
+            }
+            barrier();
+        }
+        for (int e = 0; e < 4; ++e) {
+            int c = tid + e * 128;
+            if (c >= d) continue;
+            float mx = shq[e][(tid >= 64) ? 64 : 0];
+            float inv = mx > 0.0 ? 127.0 / mx : 0.0;
+            uint code = uint(quant_round(xv[e] * inv) & 255);
+            int lc = c & 63;
+            int g = c >> 6;
+            atomicOr(sq[g][lc >> 2], code << uint(8 * (lc & 3)));
+        }
+        barrier();
+        int ng = d >> 6;
+        int g = tid >> 4;
+        int w = tid & 15;
+        if (g < ng) {
+            int colword = g * 16 + w;
+            qout[((colword >> 3) * rows + r) * 8 + (colword & 7)] = sq[g][w];
+            if (w == 0) {
+                int e = g >> 1;
+                int hh = g & 1;
+                float mx = shq[e][hh * 64];
+                sout[g * rows + r] = mx / 127.0;
+            }
+        }
+        return;
+    }
+    for (int c = tid; c < d; c += 128) {
+        float diff = x[base + c] - bias[c];
+        sum += diff * diff;
+    }
+    sh[tid] = sum;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        barrier();
+    }
+    float ms = sh[0] * (1.0 / float(d));
+    float s = scale / sqrt(ms);
+    for (int c = tid; c < d; c += 128) {
+        float nv = x[base + c] * s;
+        if (mode == 0) {
+            out_[base + c] = nv;
+        } else if (mode == 1) {
+            float o = aux1[base + c];
+            out_[base + c] = o + (nv - o) * aux2[c];
+        } else {
+            out_[base + c] = nv + aux1[c];
+        }
+    }
+}

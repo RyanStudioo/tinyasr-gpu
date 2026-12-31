@@ -1,0 +1,17 @@
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 x, 1 orig, 2 scale
+layout(set = 0, binding = 0) buffer BX { float x[]; };
+layout(set = 0, binding = 1) buffer BO { float orig[]; };
+layout(set = 0, binding = 2) buffer BS { float scale[]; };
+
+void main() {
+    int rows = pc.v[0], d = pc.v[1];
+    int n = int(rows) * int(d);
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= n) return;
+    int c = int(i % d);
+    float o = orig[i];
+    float s = scale[c];
+    x[i] = o + (x[i] - o) * s;
+}

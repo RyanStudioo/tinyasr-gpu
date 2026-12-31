@@ -1,0 +1,97 @@
+//!extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+// Small-m packed-dot GEMM: 8x16 output tile, one output per thread, BK=32.
+// bindings: 0 aq, 1 as, 2 wq, 3 ws, 4 bias, 5 residual, 6 orig, 7 bypass, 8 out
+layout(set = 0, binding = 0) buffer BAQ { uint aq[]; };
+layout(set = 0, binding = 1) buffer BAS { float as_[]; };
+layout(set = 0, binding = 2) buffer BWQ { uint wq[]; };
+layout(set = 0, binding = 3) buffer BWS { float ws[]; };
+layout(set = 0, binding = 4) buffer BBias { float bias[]; };
+layout(set = 0, binding = 5) buffer BRes { float residual[]; };
+layout(set = 0, binding = 6) buffer BOrig { float orig[]; };
+layout(set = 0, binding = 7) buffer BBypass { float bypass[]; };
+layout(set = 0, binding = 8) buffer BOut { float out_[]; };
+
+shared int sA[8][9];
+shared int sW[16][9];
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 16 + lx;
+    int tile_m = int(gl_WorkGroupID.y) * 8;
+    int tile_n = int(gl_WorkGroupID.x) * 16;
+
+    int m = pc.v[0], n = pc.v[1], k = pc.v[2], g = pc.v[3], ng = pc.v[4];
+    int has_bias = pc.v[5], act = pc.v[6], has_res = pc.v[7], has_bypass = pc.v[8];
+    int wkind = pc.v[9];
+
+    int row = tile_m + ly;
+    int col = tile_n + lx;
+    int d = 0;
+    float facc = 0.0;
+
+    for (int k0 = 0; k0 < k; k0 += 32) {
+        int kb = k0 >> 5;
+        if (tid < 64) {
+            int lr = tid >> 3;
+            int wi = tid & 7;
+            int gr = tile_m + lr;
+            uint word = 0u;
+            if (gr < m) word = aq[(kb * m + gr) * 8 + wi];
+            sA[lr][wi] = int(word);
+        }
+        if (wkind == 2) {
+            if (tid < 64) {
+                int lc = tid >> 2;
+                int wi = tid & 3;
+                int gc = tile_n + lc;
+                uint word = 0u;
+                if (gc < n) word = wq[(kb * n + gc) * 4 + wi];
+                for (int h = 0; h < 2; ++h) {
+                    uint pack = 0u;
+                    for (int q = 0; q < 4; ++q) {
+                        uint nib = (word >> uint(4 * (h * 4 + q))) & 15u;
+                        int sv = (int(nib) ^ 8) - 8;
+                        pack |= uint((sv << 4) & 255) << uint(8 * q);
+                    }
+                    sW[lc][wi * 2 + h] = int(pack);
+                }
+            }
+        } else {
+            // 16 rows x 8 words = 128 words, one per thread.
+            int lc = tid >> 3;
+            int wi = tid & 7;
+            int gc = tile_n + lc;
+            uint word = 0u;
+            if (gc < n) word = wq[(kb * n + gc) * 8 + wi];
+            sW[lc][wi] = int(word);
+        }
+        barrier();
+
+        for (int kw = 0; kw < 8; ++kw)
+            d = (d + dotPacked4x8EXT(sA[ly][kw], sW[lx][kw]));
+        barrier();
+
+        if (((k0 + 32) % g) == 0) {
+            int c = k0 / g;
+            int r0 = min(row, m - 1);
+            int c0 = min(col, n - 1);
+            facc = fma(float(d), as_[c * m + r0] * ws[c * n + c0], facc);
+            d = 0;
+        }
+    }
+
+    if (row >= m || col >= n) return;
+    float v = facc;
+    if (has_bias != 0) v += bias[col];
+    v = act_apply(act, v);
+    int oi = row * n + col;
+    if (has_res != 0) v = residual[oi] + v;
+    if (has_bypass != 0) {
+        float o = orig[oi];
+        v = o + (v - o) * bypass[col];
+    }
+    out_[oi] = v;
+}

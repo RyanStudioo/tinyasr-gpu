@@ -1,0 +1,11 @@
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// bindings: 0 dst, 1 src
+layout(set = 0, binding = 0) buffer BD { float dst[]; };
+layout(set = 0, binding = 1) buffer BS { float src[]; };
+
+void main() {
+    int n = pc.v[0];
+    int i = int(gl_GlobalInvocationID.x);
+    if (i < n) dst[i] = src[i];
+}

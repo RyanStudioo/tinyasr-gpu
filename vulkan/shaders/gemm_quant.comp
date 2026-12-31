@@ -1,0 +1,210 @@
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// bindings: 0 aq (packed int8, 4 codes per uint), 1 as (f32), 2 wq (packed i8 or i4), 3 ws (f32),
+//           4 bias, 5 residual, 6 orig, 7 bypass, 8 out, 9 qout, 10 sout
+layout(set = 0, binding = 0) buffer BAQ { uint aq[]; };
+layout(set = 0, binding = 1) buffer BAS { float as_[]; };
+layout(set = 0, binding = 2) buffer BWQ { uint wq[]; };
+layout(set = 0, binding = 3) buffer BWS { float ws[]; };
+layout(set = 0, binding = 4) buffer BBias { float bias[]; };
+layout(set = 0, binding = 5) buffer BRes { float residual[]; };
+layout(set = 0, binding = 6) buffer BOrig { float orig[]; };
+layout(set = 0, binding = 7) buffer BBypass { float bypass[]; };
+layout(set = 0, binding = 8) buffer BOut { float out_[]; };
+layout(set = 0, binding = 9) buffer BQOut { uint qout[]; };
+layout(set = 0, binding = 10) buffer BSOut { float sout[]; };
+
+// 32x64 output tile, BK=32 stage, 16x16 threads each computing 2x4 outputs.
+shared int sA[32][33];
+shared int sW[64][33];
+shared float shmax[32][16];
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 16 + lx;
+    int tile_m = int(gl_WorkGroupID.y) * 32;
+    int tile_n = int(gl_WorkGroupID.x) * 64;
+
+    int m = pc.v[0], n = pc.v[1], k = pc.v[2], g = pc.v[3], ng = pc.v[4];
+    int has_bias = pc.v[5], act = pc.v[6], has_res = pc.v[7], has_bypass = pc.v[8];
+    int wkind = pc.v[9]; // 1 = raw int8, 2 = row-major int4 (two nibbles per byte)
+    int qflag = pc.v[10];
+
+    int local_r = ly * 2;
+    int local_c = lx * 4;
+    int rowbase = tile_m + local_r;
+    int colbase = tile_n + local_c;
+
+    int d[2][4];
+    float facc[2][4];
+    for (int r = 0; r < 2; ++r) {
+        for (int q = 0; q < 4; ++q) {
+            d[r][q] = 0;
+            facc[r][q] = 0.0;
+        }
+    }
+
+    for (int k0 = 0; k0 < k; k0 += 32) {
+        int kb = k0 >> 5;
+        // packed int8 activations: 32 rows x 8 words = 256 words, one per thread
+        {
+            int lr = tid >> 3;
+            int wi = tid & 7;
+            int gr = tile_m + lr;
+            uint word = 0u;
+            if (gr < m) word = aq[(kb * m + gr) * 8 + wi];
+            int base = wi << 2;
+            int b0 = int(word & 255u);
+            int b1 = int((word >> 8) & 255u);
+            int b2 = int((word >> 16) & 255u);
+            int b3 = int((word >> 24) & 255u);
+            sA[lr][base + 0] = (b0 ^ 128) - 128;
+            sA[lr][base + 1] = (b1 ^ 128) - 128;
+            sA[lr][base + 2] = (b2 ^ 128) - 128;
+            sA[lr][base + 3] = (b3 ^ 128) - 128;
+        }
+        if (wkind == 2) {
+            // Blocked int4: [k/32][n][4 words], one 32-bit word (8 nibbles) per thread.
+            int lc = tid >> 2;
+            int wi = tid & 3;
+            int gc = tile_n + lc;
+            int val[8];
+            for (int q = 0; q < 8; ++q) val[q] = 0;
+            if (gc < n) {
+                uint word = wq[(kb * n + gc) * 4 + wi];
+                for (int q = 0; q < 8; ++q) {
+                    int nib = int((word >> uint(4 * q)) & 15u);
+                    int sv = (nib ^ 8) - 8;
+                    val[q] = sv << 4;
+                }
+            }
+            for (int q = 0; q < 8; ++q) sW[lc][wi * 8 + q] = val[q];
+        } else {
+            // Blocked int8: [k/32][n][8 words]; two words per thread.
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                int idx = tid + it * 256;
+                int lc = idx >> 3;
+                int wi = idx & 7;
+                int gc = tile_n + lc;
+                uint word = 0u;
+                if (gc < n) word = wq[(kb * n + gc) * 8 + wi];
+                int base = wi * 4;
+                sW[lc][base + 0] = int(word << 24) >> 24;
+                sW[lc][base + 1] = int(word << 16) >> 24;
+                sW[lc][base + 2] = int(word << 8) >> 24;
+                sW[lc][base + 3] = int(word) >> 24;
+            }
+        }
+        barrier();
+
+        for (int kk = 0; kk < 32; ++kk) {
+            int a0 = sA[local_r + 0][kk];
+            int a1 = sA[local_r + 1][kk];
+            int w0 = sW[local_c + 0][kk];
+            int w1 = sW[local_c + 1][kk];
+            int w2 = sW[local_c + 2][kk];
+            int w3 = sW[local_c + 3][kk];
+            d[0][0] += a0 * w0;
+            d[0][1] += a0 * w1;
+            d[0][2] += a0 * w2;
+            d[0][3] += a0 * w3;
+            d[1][0] += a1 * w0;
+            d[1][1] += a1 * w1;
+            d[1][2] += a1 * w2;
+            d[1][3] += a1 * w3;
+        }
+        barrier();
+
+        if (((k0 + 32) % g) == 0) {
+            int c = k0 / g;
+            int r0 = min(rowbase + 0, m - 1);
+            int r1 = min(rowbase + 1, m - 1);
+            float sa0 = as_[c * m + r0];
+            float sa1 = as_[c * m + r1];
+            for (int q = 0; q < 4; ++q) {
+                int col = min(colbase + q, n - 1);
+                float sw = ws[c * n + col];
+                facc[0][q] = fma(float(d[0][q]), sa0 * sw, facc[0][q]);
+                facc[1][q] = fma(float(d[1][q]), sa1 * sw, facc[1][q]);
+                d[0][q] = 0;
+                d[1][q] = 0;
+            }
+        }
+    }
+
+    if (qflag == 0) {
+        for (int r = 0; r < 2; ++r) {
+            int row = rowbase + r;
+            if (row >= m) continue;
+            for (int q = 0; q < 4; ++q) {
+                int col = colbase + q;
+                if (col >= n) continue;
+                float v = facc[r][q];
+                if (has_bias != 0) v += bias[col];
+                v = act_apply(act, v);
+                int oi = row * n + col;
+                if (has_res != 0) v = residual[oi] + v;
+                if (has_bypass != 0) {
+                    float o = orig[oi];
+                    v = o + (v - o) * bypass[col];
+                }
+                out_[oi] = v;
+            }
+        }
+        return;
+    }
+
+    float vv[2][4];
+    for (int r = 0; r < 2; ++r) {
+        int row = rowbase + r;
+        for (int q = 0; q < 4; ++q) {
+            int col = colbase + q;
+            float v = 0.0;
+            if (row < m && col < n) {
+                v = facc[r][q];
+                if (has_bias != 0) v += bias[col];
+                v = act_apply(act, v);
+                int oi = row * n + col;
+                if (has_res != 0) v = residual[oi] + v;
+                if (has_bypass != 0) {
+                    float o = orig[oi];
+                    v = o + (v - o) * bypass[col];
+                }
+                out_[oi] = v;
+            }
+            vv[r][q] = v;
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        int row = rowbase + r;
+        float lm = max(max(abs(vv[r][0]), abs(vv[r][1])), max(abs(vv[r][2]), abs(vv[r][3])));
+        shmax[local_r + r][lx] = (row < m) ? lm : 0.0;
+    }
+    barrier();
+    for (int st = 8; st > 0; st >>= 1) {
+        if (lx < st) {
+            for (int r = 0; r < 2; ++r) {
+                float o = shmax[local_r + r][lx + st];
+                if (o > shmax[local_r + r][lx]) shmax[local_r + r][lx] = o;
+            }
+        }
+        barrier();
+    }
+    int c = int(gl_WorkGroupID.x);
+    for (int r = 0; r < 2; ++r) {
+        int row = rowbase + r;
+        float mx = shmax[local_r + r][0];
+        if (row >= m) continue;
+        if (lx == 0) sout[c * m + row] = mx / 127.0;
+        float inv = mx > 0.0 ? 127.0 / mx : 0.0;
+        uint b0 = uint(quant_round(vv[r][0] * inv) & 255);
+        uint b1 = uint(quant_round(vv[r][1] * inv) & 255);
+        uint b2 = uint(quant_round(vv[r][2] * inv) & 255);
+        uint b3 = uint(quant_round(vv[r][3] * inv) & 255);
+        int colword = c * 16 + lx;
+        qout[((colword >> 3) * m + row) * 8 + (colword & 7)] =
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+}
