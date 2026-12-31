@@ -11,7 +11,7 @@ layout(set = 0, binding = 5) buffer BSOut { float sout[]; };
 // 64x64 output tile, BK=16 stage, 16x16 threads each computing 4x4 outputs.
 shared float sA[64][17];
 shared float sB[16][65];
-shared float shmax[64][16];
+shared uint sb[64][16];
 
 void main() {
     int lx = int(gl_LocalInvocationID.x);
@@ -29,9 +29,8 @@ void main() {
     if (h >= batch) return;
 
     int local_r = ly * 4;
-    int local_c = lx * 4;
     int rowbase = tile_m + local_r;
-    int colbase = tile_n + local_c;
+    int colbase = tile_n + lx;
     int abase_h = h * abatch_off;
     int bbase_col = boff + h * bbatch_off;
 
@@ -67,10 +66,10 @@ void main() {
             float a1 = sA[local_r + 1][kk];
             float a2 = sA[local_r + 2][kk];
             float a3 = sA[local_r + 3][kk];
-            float b0 = sB[kk][local_c + 0];
-            float b1 = sB[kk][local_c + 1];
-            float b2 = sB[kk][local_c + 2];
-            float b3 = sB[kk][local_c + 3];
+            float b0 = sB[kk][lx + 0];
+            float b1 = sB[kk][lx + 16];
+            float b2 = sB[kk][lx + 32];
+            float b3 = sB[kk][lx + 48];
             acc[0][0] = fma(a0, b0, acc[0][0]);
             acc[0][1] = fma(a0, b1, acc[0][1]);
             acc[0][2] = fma(a0, b2, acc[0][2]);
@@ -96,7 +95,7 @@ void main() {
             int row = rowbase + r;
             if (row >= m) continue;
             for (int q = 0; q < 4; ++q) {
-                int col = colbase + q;
+                int col = colbase + q * 16;
                 if (col >= n) continue;
                 float v = acc[r][q];
                 if (has_mul != 0) v *= mul[row * mul_stride + mul_off + col];
@@ -110,7 +109,7 @@ void main() {
     for (int r = 0; r < 4; ++r) {
         int row = rowbase + r;
         for (int q = 0; q < 4; ++q) {
-            int col = colbase + q;
+            int col = colbase + q * 16;
             float v = 0.0;
             if (row < m && col < n) {
                 v = acc[r][q];
@@ -123,29 +122,45 @@ void main() {
     for (int r = 0; r < 4; ++r) {
         int row = rowbase + r;
         float lm = max(max(abs(vv[r][0]), abs(vv[r][1])), max(abs(vv[r][2]), abs(vv[r][3])));
-        shmax[local_r + r][lx] = (row < m) ? lm : 0.0;
+        sb[local_r + r][lx] = floatBitsToUint((row < m) ? lm : 0.0);
     }
     barrier();
     for (int st = 8; st > 0; st >>= 1) {
         if (lx < st) {
             for (int r = 0; r < 4; ++r) {
-                float o = shmax[local_r + r][lx + st];
-                if (o > shmax[local_r + r][lx]) shmax[local_r + r][lx] = o;
+                float cur = uintBitsToFloat(sb[local_r + r][lx]);
+                float o = uintBitsToFloat(sb[local_r + r][lx + st]);
+                if (o > cur) sb[local_r + r][lx] = floatBitsToUint(o);
             }
         }
         barrier();
     }
+    float mxs[4];
+    for (int r = 0; r < 4; ++r) mxs[r] = uintBitsToFloat(sb[local_r + r][0]);
+    barrier();
+    for (int i = tid; i < 64 * 16; i += 256) sb[i >> 4][i & 15] = 0u;
+    barrier();
     int c = int(gl_WorkGroupID.x);
     for (int r = 0; r < 4; ++r) {
         int row = rowbase + r;
         if (row >= m) continue;
-        float mx = shmax[local_r + r][0];
+        float mx = mxs[r];
         if (lx == 0) sout[c * m + row] = mx / 127.0;
         float inv = mx > 0.0 ? 127.0 / mx : 0.0;
-        uint b0 = uint(quant_round(vv[r][0] * inv) & 255);
-        uint b1 = uint(quant_round(vv[r][1] * inv) & 255);
-        uint b2 = uint(quant_round(vv[r][2] * inv) & 255);
-        uint b3 = uint(quant_round(vv[r][3] * inv) & 255);
-        qout[row * (n >> 2) + c * 16 + lx] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        for (int q = 0; q < 4; ++q) {
+            uint code = uint(quant_round(vv[r][q] * inv) & 255);
+            int word = (lx >> 2) + q * 4;
+            atomicOr(sb[local_r + r][word], code << uint(8 * (lx & 3)));
+        }
+    }
+    barrier();
+    for (int i = tid; i < 64 * 16; i += 256) {
+        int rr = i >> 4;
+        int w = i & 15;
+        int row = tile_m + rr;
+        if (row < m) {
+            int colword = c * 16 + w;
+            qout[((colword >> 3) * m + row) * 8 + (colword & 7)] = sb[rr][w];
+        }
     }
 }

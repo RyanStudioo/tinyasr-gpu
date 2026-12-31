@@ -32,6 +32,7 @@ typedef uint64_t VkDescriptorSet;
 typedef uint64_t VkDescriptorPool;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
+typedef uint64_t VkQueryPool;
 
 #define VK_MAX_MEMORY_TYPES 32
 #define VK_MAX_MEMORY_HEAPS 16
@@ -85,6 +86,37 @@ typedef struct {
 } VkFenceCreateInfo;
 #define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO 8
 #define VK_FENCE_CREATE_SIGNALED_BIT 1
+
+typedef struct {
+    uint32_t sType; const void* pNext; VkDeviceMemory memory;
+    VkDeviceSize offset; VkDeviceSize size;
+} VkMappedMemoryRange;
+#define VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE 6
+#define VK_WHOLE_SIZE (~0ull)
+
+typedef struct {
+    uint32_t sType; const void* pNext; VkFlags flags;
+    uint32_t queryType; uint32_t queryCount; VkFlags pipelineStatistics;
+} VkQueryPoolCreateInfo;
+#define VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO 11
+#define VK_QUERY_TYPE_TIMESTAMP 2u
+#define VK_QUERY_RESULT_64_BIT 1u
+#define VK_QUERY_RESULT_WAIT_BIT 2u
+
+typedef struct {
+    char extensionName[256];
+    uint32_t specVersion;
+} VkExtensionProperties;
+
+typedef struct {
+    uint32_t sType; void* pNext; VkFlags shaderIntegerDotProduct;
+} VkPhysicalDeviceShaderIntegerDotProductFeatures;
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES 1000280000u
+
+typedef struct {
+    uint32_t sType; void* pNext; uint32_t features[55];
+} VkPhysicalDeviceFeatures2;
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 1000059000u
 
 typedef struct {
     uint32_t sType; const void* pNext; VkFlags flags;
@@ -227,7 +259,9 @@ typedef struct {
 #define VK_SHARING_MODE_EXCLUSIVE 0u
 #define VK_SHADER_STAGE_COMPUTE_BIT 32u
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7u
+#define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT 1u
 #define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT 2048u
+#define VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT 8192u
 #define VK_PIPELINE_STAGE_TRANSFER_BIT 4096u
 #define VK_PIPELINE_STAGE_HOST_BIT 16384u
 #define VK_ACCESS_SHADER_READ_BIT 32u

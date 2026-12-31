@@ -142,7 +142,7 @@ fn build_vulkan(out_dir: &Path) {
     println!("cargo:rerun-if-changed=vulkan/tinyasr_vulkan.cpp");
     println!("cargo:rerun-if-changed=vulkan/tinyasr_vulkan.h");
     println!("cargo:rerun-if-changed=vulkan/tinyasr_vk_min.h");
-    println!("cargo:rerun-if-changed=vulkan/shaders/common.glsl");
+    println!("cargo:rerun-if-changed=vulkan/shaders");
     println!("cargo:rerun-if-env-changed=TINYASR_GLSLANG");
     println!("cargo:rerun-if-env-changed=TINYASR_VULKAN_CXX");
 
@@ -180,7 +180,19 @@ fn build_vulkan(out_dir: &Path) {
     let mut entries = String::new();
     for (name, path) in &shaders {
         let src = fs::read_to_string(path).expect("read shader");
-        let combined = format!("#version 450\n{common}\n{src}\n");
+        let mut directives = String::new();
+        let mut body = String::new();
+        for line in src.lines() {
+            if let Some(rest) = line.strip_prefix("//!") {
+                directives.push('#');
+                directives.push_str(rest);
+                directives.push('\n');
+            } else {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        let combined = format!("#version 450\n{directives}{common}\n{body}");
         let glsl_path = out_dir.join(format!("{name}.glsl"));
         fs::write(&glsl_path, combined).expect("write combined shader");
         let spv_path = out_dir.join(format!("{name}.spv"));

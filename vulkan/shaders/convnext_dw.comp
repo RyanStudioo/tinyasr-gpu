@@ -16,13 +16,16 @@ void main() {
     for (int f = 0; f < 19; ++f) acc[f] = dw_b[c];
     for (int dt = 0; dt < 7; ++dt) {
         float w7[7];
+        float xrow[19];
+        int rbase = (i + dt) * 19;
         for (int df = 0; df < 7; ++df) w7[df] = dw_w[(dt * 7 + df) * 128 + c];
+        for (int ff = 0; ff < 19; ++ff) xrow[ff] = rows[(rbase + ff) * 128 + c];
         for (int f = 0; f < 19; ++f) {
             float a = acc[f];
             for (int df = 0; df < 7; ++df) {
                 int ff = f + df - 3;
                 if (ff >= 0 && ff < 19) {
-                    a = fma(w7[df], rows[((i + dt) * 19 + ff) * 128 + c], a);
+                    a = fma(w7[df], xrow[ff], a);
                 }
             }
             acc[f] = a;

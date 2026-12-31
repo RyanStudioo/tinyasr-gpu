@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <initializer_list>
 #include <chrono>
+#include <map>
+#include <tuple>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -51,17 +53,84 @@ static double vk_prof_now_ms() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
+struct ShapeKey {
+    int shader = 0, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+    bool operator<(const ShapeKey& o) const {
+        return std::tie(shader, a, b, c, d, e, f) <
+               std::tie(o.shader, o.a, o.b, o.c, o.d, o.e, o.f);
+    }
+};
+struct ShapeStat { double ms = 0; long n = 0; };
+
 static struct VkProf {
     double begin_ms = 0, wait_ms = 0, alloc_ms = 0, update_ms = 0, record_ms = 0;
     long dispatches = 0, encodes = 0;
+    double shader_ms[SH_COUNT] = {};
+    long shader_count[SH_COUNT] = {};
+    std::map<ShapeKey, ShapeStat> shapes;
+    double gpu_total_ms = 0;
+    long gpu_samples = 0;
     void report() const {
         if (!vk_prof_on() || encodes == 0) return;
         fprintf(stderr,
                 "vk_profile encodes=%ld dispatches/enc=%.0f begin_avg=%.3fms (wait=%.3f alloc=%.3f update=%.3f record=%.3f)\n",
                 encodes, (double)dispatches / encodes, begin_ms / encodes, wait_ms / encodes,
                 alloc_ms / encodes, update_ms / encodes, record_ms / encodes);
+        if (gpu_total_ms <= 0.0) return;
+        struct Row { int id; double ms; long n; };
+        std::vector<Row> rows;
+        for (int i = 0; i < SH_COUNT; ++i) {
+            if (shader_ms[i] > 0.0)
+                rows.push_back({i, shader_ms[i] / encodes, shader_count[i] / encodes});
+        }
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.ms > b.ms; });
+        double total = gpu_total_ms / encodes;
+        fprintf(stderr, "vk_profile gpu_total=%.3fms/enc sampled_dispatches=%.0f/enc\n",
+                total, (double)gpu_samples / encodes);
+        for (size_t i = 0; i < rows.size() && i < 24; ++i) {
+            fprintf(stderr, "vk_profile   %-22s %7.3fms %4.1f%% n=%ld\n",
+                    tinyasr_shaders[rows[i].id].name, rows[i].ms,
+                    total > 0.0 ? 100.0 * rows[i].ms / total : 0.0, rows[i].n);
+        }
+        std::vector<std::pair<ShapeKey, ShapeStat>> ss(shapes.begin(), shapes.end());
+        std::sort(ss.begin(), ss.end(), [](const auto& a, const auto& b) {
+            return a.second.ms > b.second.ms;
+        });
+        for (size_t i = 0; i < ss.size() && i < 24; ++i) {
+            const auto& k = ss[i].first;
+            fprintf(stderr, "vk_shape    %-18s %7.3fms n=%4ld  shape=(%d,%d,%d,%d,%d,%d)\n",
+                    tinyasr_shaders[k.shader].name, ss[i].second.ms / encodes,
+                    ss[i].second.n / encodes, k.a, k.b, k.c, k.d, k.e, k.f);
+        }
     }
 } g_prof;
+
+static ShapeKey make_shape_key(int shader, const int* v) {
+    ShapeKey k;
+    k.shader = shader;
+    if (shader == SH_gemm_quant) {
+        k.a = v[0]; k.b = v[1]; k.c = v[2]; k.d = v[3]; k.e = v[10];
+    } else if (shader == SH_gemm_f32_nt || shader == SH_gemm_f32_ntv) {
+        k.a = v[6]; k.b = v[7]; k.c = v[8]; k.d = v[9]; k.e = v[16];
+    } else if (shader == SH_conv_dw_swoosh || shader == SH_conv_dw_swoosh_fused) {
+        k.a = v[0]; k.b = v[1]; k.c = v[2]; k.d = v[3]; k.e = v[4];
+    } else if (shader == SH_gemm_f32_nn || shader == SH_gemm_f32_nn16 ||
+               shader == SH_gemm_f32_nn16v32 || shader == SH_gemm_f32_nnv) {
+        k.a = v[5]; k.b = v[6]; k.c = v[7]; k.d = v[14]; k.e = v[15];
+    } else if (shader == SH_gemm_quant_dp4a || shader == SH_gemm_quant_dp4a_m8 ||
+               shader == SH_gemm_quant_dp4a_m8q || shader == SH_gemm_quant_dp4a64) {
+        k.a = v[0]; k.b = v[1]; k.c = v[2]; k.d = v[3]; k.e = v[10];
+    } else if (shader == SH_attn_pos_softmax || shader == SH_attn_pos_softmax256) {
+        k.a = v[4]; k.b = v[5]; k.c = v[2]; k.d = v[3];
+    } else if (shader == SH_biasnorm) {
+        k.a = v[0]; k.b = v[1]; k.c = v[3]; k.d = v[4];
+    } else if (shader == SH_quant_act) {
+        k.a = v[0]; k.b = v[1]; k.c = v[2];
+    } else {
+        k.a = v[0]; k.b = v[1]; k.c = v[2];
+    }
+    return k;
+}
 
 static void set_error(const char* fmt, ...) {
     va_list ap;
@@ -83,7 +152,11 @@ static void ck(VkResult r, const char* what) {
 
 typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance*);
 typedef void (*PFN_vkDestroyInstance)(VkInstance, const VkAllocationCallbacks*);
+typedef void* (*PFN_vkGetInstanceProcAddr)(VkInstance, const char*);
+typedef VkResult (*PFN_vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*);
 typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*);
+typedef VkResult (*PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
+typedef void (*PFN_vkGetPhysicalDeviceFeatures2KHR)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, void*);
 typedef void (*PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
 typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
@@ -132,12 +205,22 @@ typedef void (*PFN_vkDestroyFence)(VkDevice, VkFence, const VkAllocationCallback
 typedef VkResult (*PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence*, uint32_t, uint64_t);
 typedef VkResult (*PFN_vkGetFenceStatus)(VkDevice, VkFence);
 typedef VkResult (*PFN_vkResetFences)(VkDevice, uint32_t, const VkFence*);
+typedef VkResult (*PFN_vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool*);
+typedef void (*PFN_vkDestroyQueryPool)(VkDevice, VkQueryPool, const VkAllocationCallbacks*);
+typedef void (*PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdWriteTimestamp)(VkCommandBuffer, uint32_t, VkQueryPool, uint32_t);
+typedef VkResult (*PFN_vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags);
+typedef VkResult (*PFN_vkFlushMappedMemoryRanges)(VkDevice, uint32_t, const VkMappedMemoryRange*);
+typedef VkResult (*PFN_vkInvalidateMappedMemoryRanges)(VkDevice, uint32_t, const VkMappedMemoryRange*);
 
 struct VkApi {
     void* lib = nullptr;
     PFN_vkCreateInstance pCreateInstance;
     PFN_vkDestroyInstance pDestroyInstance;
+    PFN_vkGetInstanceProcAddr pGetInstanceProcAddr;
+    PFN_vkEnumerateInstanceExtensionProperties pEnumerateInstanceExtensionProperties;
     PFN_vkEnumeratePhysicalDevices pEnumeratePhysicalDevices;
+    PFN_vkEnumerateDeviceExtensionProperties pEnumerateDeviceExtensionProperties;
     PFN_vkGetPhysicalDeviceProperties pGetPhysicalDeviceProperties;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties pGetPhysicalDeviceQueueFamilyProperties;
     PFN_vkGetPhysicalDeviceMemoryProperties pGetPhysicalDeviceMemoryProperties;
@@ -186,6 +269,13 @@ struct VkApi {
     PFN_vkWaitForFences pWaitForFences;
     PFN_vkGetFenceStatus pGetFenceStatus;
     PFN_vkResetFences pResetFences;
+    PFN_vkCreateQueryPool pCreateQueryPool;
+    PFN_vkDestroyQueryPool pDestroyQueryPool;
+    PFN_vkCmdResetQueryPool pCmdResetQueryPool;
+    PFN_vkCmdWriteTimestamp pCmdWriteTimestamp;
+    PFN_vkGetQueryPoolResults pGetQueryPoolResults;
+    PFN_vkFlushMappedMemoryRanges pFlushMappedMemoryRanges;
+    PFN_vkInvalidateMappedMemoryRanges pInvalidateMappedMemoryRanges;
 };
 static VkApi vk;
 
@@ -204,7 +294,10 @@ static void load_vulkan_library() {
     if (!vk.lib) throw VkErr{"could not load a Vulkan loader (libvulkan / MoltenVK)"};
     load_fn("vkCreateInstance", vk.pCreateInstance);
     load_fn("vkDestroyInstance", vk.pDestroyInstance);
+    load_fn("vkGetInstanceProcAddr", vk.pGetInstanceProcAddr);
+    load_fn("vkEnumerateInstanceExtensionProperties", vk.pEnumerateInstanceExtensionProperties);
     load_fn("vkEnumeratePhysicalDevices", vk.pEnumeratePhysicalDevices);
+    load_fn("vkEnumerateDeviceExtensionProperties", vk.pEnumerateDeviceExtensionProperties);
     load_fn("vkGetPhysicalDeviceProperties", vk.pGetPhysicalDeviceProperties);
     load_fn("vkGetPhysicalDeviceQueueFamilyProperties", vk.pGetPhysicalDeviceQueueFamilyProperties);
     load_fn("vkGetPhysicalDeviceMemoryProperties", vk.pGetPhysicalDeviceMemoryProperties);
@@ -253,6 +346,13 @@ static void load_vulkan_library() {
     load_fn("vkWaitForFences", vk.pWaitForFences);
     load_fn("vkGetFenceStatus", vk.pGetFenceStatus);
     load_fn("vkResetFences", vk.pResetFences);
+    load_fn("vkCreateQueryPool", vk.pCreateQueryPool);
+    load_fn("vkDestroyQueryPool", vk.pDestroyQueryPool);
+    load_fn("vkCmdResetQueryPool", vk.pCmdResetQueryPool);
+    load_fn("vkCmdWriteTimestamp", vk.pCmdWriteTimestamp);
+    load_fn("vkGetQueryPoolResults", vk.pGetQueryPoolResults);
+    load_fn("vkFlushMappedMemoryRanges", vk.pFlushMappedMemoryRanges);
+    load_fn("vkInvalidateMappedMemoryRanges", vk.pInvalidateMappedMemoryRanges);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -272,6 +372,8 @@ struct Buf {
     VkDeviceSize offset = 0;
     VkDeviceSize size = 0;
     uint8_t* host = nullptr;
+    VkDeviceMemory mem = 0;
+    bool mem_coherent = true;
 };
 
 struct Ctx {
@@ -288,6 +390,10 @@ struct Ctx {
     VkDeviceMemory dummy_mem = 0;
     VkPhysicalDeviceMemoryProperties memprops;
     uint64_t max_storage_range = 128ull << 20;
+    bool timestamps = false;
+    float timestamp_period = 0.0f;
+    bool integer_dot = false;
+    VkDeviceSize min_storage_offset = 16;
     std::string device_name;
 };
 static Ctx g_ctx;
@@ -375,6 +481,12 @@ struct Encoder {
     int out_t = 0, out_d = 0;
     Buf out_stage;
     std::vector<float> out_host;
+    static constexpr uint32_t PROF_QUERIES = 8192;
+    VkQueryPool qpool = 0;
+    uint32_t prof_query = 0;
+    std::vector<int> prof_ids;
+    std::vector<ShapeKey> prof_keys;
+    std::vector<uint64_t> prof_stamps;
 };
 
 static VkDevice dev() { return g_ctx.dev; }
@@ -404,9 +516,11 @@ static uint32_t choose_mem_type(uint32_t bits, bool host) {
 
 static void alloc_from_pools(Encoder* e, VkDeviceSize bytes, VkDeviceSize align, uint32_t bits,
                              bool temp, bool host, VkDeviceMemory* out_mem, VkDeviceSize* out_off,
-                             uint8_t** out_host) {
+                             uint8_t** out_host, bool* out_coherent) {
     if (align < 16) align = 16;
     uint32_t tidx = choose_mem_type(bits, host);
+    bool coherent = (g_ctx.memprops.memoryTypes[tidx].propertyFlags &
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     auto& pools = temp ? e->temp_pools : e->persist_pools;
     for (MemPool* p : pools) {
         if (p->type_idx != tidx || p->temp != temp || p->host != host) continue;
@@ -416,6 +530,7 @@ static void alloc_from_pools(Encoder* e, VkDeviceSize bytes, VkDeviceSize align,
             *out_mem = p->mem;
             *out_off = off;
             *out_host = host ? p->mapped + off : nullptr;
+            *out_coherent = coherent;
             return;
         }
     }
@@ -454,6 +569,7 @@ static void alloc_from_pools(Encoder* e, VkDeviceSize bytes, VkDeviceSize align,
     *out_mem = p->mem;
     *out_off = off;
     *out_host = host ? p->mapped + off : nullptr;
+    *out_coherent = coherent;
 }
 
 static VkDeviceSize temp_size_class(VkDeviceSize bytes) {
@@ -497,9 +613,13 @@ static Buf create_buf(Encoder* e, VkDeviceSize bytes, bool temp, bool host) {
     VkDeviceMemory mem = 0;
     VkDeviceSize off = 0;
     uint8_t* hp = nullptr;
-    alloc_from_pools(e, req.size, req.alignment, req.memoryTypeBits, temp, host, &mem, &off, &hp);
+    bool coherent = true;
+    alloc_from_pools(e, req.size, req.alignment, req.memoryTypeBits, temp, host, &mem, &off, &hp,
+                     &coherent);
     ck(vk.pBindBufferMemory(dev(), b.buf, mem, off), "vkBindBufferMemory");
     b.host = hp;
+    b.mem = mem;
+    b.mem_coherent = coherent;
     if (temp) {
         e->temp_cache.push_back({b, alloc_size, host, true});
     } else {
@@ -512,9 +632,33 @@ static Buf slice_buf(const Buf& base, VkDeviceSize elem_off, VkDeviceSize elems)
     Buf b;
     b.buf = base.buf;
     b.offset = base.offset + elem_off * 4;
+    if (g_ctx.min_storage_offset > 1 && (b.offset % g_ctx.min_storage_offset) != 0)
+        throw VkErr{"storage-buffer slice offset is not aligned to minStorageBufferOffsetAlignment"};
     b.size = elems * 4;
     b.host = nullptr;
+    b.mem = base.mem;
+    b.mem_coherent = base.mem_coherent;
     return b;
+}
+
+static void flush_host_buf(const Buf& b) {
+    if (!b.host || b.mem_coherent || !b.mem) return;
+    VkMappedMemoryRange r{};
+    r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    r.memory = b.mem;
+    r.offset = 0;
+    r.size = VK_WHOLE_SIZE;
+    ck(vk.pFlushMappedMemoryRanges(dev(), 1, &r), "vkFlushMappedMemoryRanges");
+}
+
+static void invalidate_host_buf(const Buf& b) {
+    if (!b.host || b.mem_coherent || !b.mem) return;
+    VkMappedMemoryRange r{};
+    r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    r.memory = b.mem;
+    r.offset = 0;
+    r.size = VK_WHOLE_SIZE;
+    ck(vk.pInvalidateMappedMemoryRanges(dev(), 1, &r), "vkInvalidateMappedMemoryRanges");
 }
 
 static void barrier_all(Encoder* e) {
@@ -558,9 +702,19 @@ static void barrier_transfer_compute(Encoder* e) {
                            0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
+static void barrier_transfer_host(Encoder* e) {
+    if (!e->recording) return;
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vk.pCmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
 static VkPipeline get_pipeline(int shader) {
-    if (g_ctx.pipelines[shader]) return g_ctx.pipelines[shader];
     if (shader < 0 || shader >= SH_COUNT) throw VkErr{"bad shader id"};
+    if (g_ctx.pipelines[shader]) return g_ctx.pipelines[shader];
     const TinySpv& s = tinyasr_shaders[shader];
     VkShaderModuleCreateInfo smi{};
     smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -664,11 +818,22 @@ static void dispatch(Encoder* e, int shader, uint32_t gx, uint32_t gy, uint32_t 
     double t2 = prof ? vk_prof_now_ms() : 0.0;
     if (prof) g_prof.update_ms += t2 - t1;
 
+    bool gpu_prof = prof && g_ctx.timestamps && e->qpool && e->prof_query + 2 <= Encoder::PROF_QUERIES;
+    if (gpu_prof) {
+        vk.pCmdWriteTimestamp(e->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e->qpool, e->prof_query);
+    }
     barrier_compute(e);
     vk.pCmdBindPipeline(e->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vk.pCmdBindDescriptorSets(e->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ctx.pl, 0, 1, &set, 0, nullptr);
     vk.pCmdPushConstants(e->cmd, g_ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), pc.v);
     vk.pCmdDispatch(e->cmd, gx, gy, gz);
+    if (gpu_prof) {
+        vk.pCmdWriteTimestamp(e->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e->qpool,
+                              e->prof_query + 1);
+        e->prof_ids.push_back(shader);
+        if (vk_prof_on()) e->prof_keys.push_back(make_shape_key(shader, pc.v));
+        e->prof_query += 2;
+    }
     if (prof) g_prof.record_ms += vk_prof_now_ms() - t2;
 }
 
@@ -683,10 +848,37 @@ static void init_ctx() {
     ai.pApplicationName = "tinyasr";
     ai.pEngineName = "tinyasr-vulkan";
     ai.apiVersion = VK_API_VERSION_1_0;
+    bool have_props2 = false;
+    {
+        uint32_t nie = 0;
+        if (vk.pEnumerateInstanceExtensionProperties &&
+            vk.pEnumerateInstanceExtensionProperties(nullptr, &nie, nullptr) == VK_SUCCESS &&
+            nie > 0) {
+            std::vector<VkExtensionProperties> iext(nie);
+            if (vk.pEnumerateInstanceExtensionProperties(nullptr, &nie, iext.data()) == VK_SUCCESS) {
+                for (const auto& ep : iext) {
+                    if (strcmp(ep.extensionName, "VK_KHR_get_physical_device_properties2") == 0) {
+                        have_props2 = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const char* inst_ext_name = "VK_KHR_get_physical_device_properties2";
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &ai;
+    if (have_props2) {
+        ici.enabledExtensionCount = 1;
+        ici.ppEnabledExtensionNames = &inst_ext_name;
+    }
     ck(vk.pCreateInstance(&ici, nullptr, &g_ctx.inst), "vkCreateInstance");
+    PFN_vkGetPhysicalDeviceFeatures2KHR get_features2 = nullptr;
+    if (have_props2 && vk.pGetInstanceProcAddr) {
+        get_features2 = (PFN_vkGetPhysicalDeviceFeatures2KHR)vk.pGetInstanceProcAddr(
+            g_ctx.inst, "vkGetPhysicalDeviceFeatures2KHR");
+    }
 
     uint32_t ndev = 0;
     ck(vk.pEnumeratePhysicalDevices(g_ctx.inst, &ndev, nullptr), "vkEnumeratePhysicalDevices");
@@ -698,6 +890,7 @@ static void init_ctx() {
     int chosen = -1;
     VkPhysicalDevice chosen_pd = 0;
     uint32_t chosen_qf = 0;
+    uint32_t chosen_ts_bits = 0;
     char chosen_name[256] = "";
     std::vector<char> propbuf(1024);
     for (uint32_t di = 0; di < ndev; ++di) {
@@ -709,9 +902,11 @@ static void init_ctx() {
         std::vector<VkQueueFamilyProperties> qfs(nqf);
         vk.pGetPhysicalDeviceQueueFamilyProperties(devs[di], &nqf, qfs.data());
         uint32_t qf = UINT32_MAX;
+        uint32_t ts_bits = 0;
         for (uint32_t qi = 0; qi < nqf; ++qi) {
             if (qfs[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) {
                 qf = qi;
+                ts_bits = qfs[qi].timestampValidBits;
                 break;
             }
         }
@@ -727,6 +922,7 @@ static void init_ctx() {
             chosen = (int)di;
             chosen_pd = devs[di];
             chosen_qf = qf;
+            chosen_ts_bits = ts_bits;
             snprintf(chosen_name, sizeof(chosen_name), "%s", name);
             break;
         }
@@ -741,6 +937,15 @@ static void init_ctx() {
     uint32_t msr = 0;
     memcpy(&msr, propbuf.data() + 296 + 28, 4);
     if (msr) g_ctx.max_storage_range = msr;
+    VkDeviceSize min_off = 0;
+    memcpy(&min_off, propbuf.data() + 624, sizeof(VkDeviceSize));
+    if (min_off > 16) g_ctx.min_storage_offset = min_off;
+    uint32_t ts_ok = 0;
+    float ts_period = 0.0f;
+    memcpy(&ts_ok, propbuf.data() + 716, 4);
+    memcpy(&ts_period, propbuf.data() + 720, 4);
+    g_ctx.timestamp_period = ts_period;
+    g_ctx.timestamps = chosen_ts_bits != 0 && ts_ok != 0 && ts_period > 0.0f;
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -752,7 +957,57 @@ static void init_ctx() {
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    ck(vk.pCreateDevice(g_ctx.phys, &dci, nullptr, &g_ctx.dev), "vkCreateDevice");
+
+    bool want_dot = true;
+    const char* dot_env = getenv("TINYASR_VULKAN_DOT");
+    if (dot_env && dot_env[0] == '0') want_dot = false;
+    bool has_dot_ext = false;
+    if (want_dot) {
+        uint32_t next = 0;
+        if (vk.pEnumerateDeviceExtensionProperties(g_ctx.phys, nullptr, &next, nullptr) == VK_SUCCESS &&
+            next > 0) {
+            std::vector<VkExtensionProperties> exts(next);
+            if (vk.pEnumerateDeviceExtensionProperties(g_ctx.phys, nullptr, &next, exts.data()) == VK_SUCCESS) {
+                for (const auto& ep : exts) {
+                    if (strcmp(ep.extensionName, "VK_KHR_shader_integer_dot_product") == 0) {
+                        has_dot_ext = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dot_feat{};
+    const char* dot_ext_name = "VK_KHR_shader_integer_dot_product";
+    bool dot_ok = false;
+    if (has_dot_ext && get_features2) {
+        dot_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+        dot_feat.pNext = nullptr;
+        dot_feat.shaderIntegerDotProduct = 0;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &dot_feat;
+        get_features2(g_ctx.phys, &f2);
+        dot_ok = dot_feat.shaderIntegerDotProduct != 0;
+    }
+    if (has_dot_ext && dot_ok) {
+        dot_feat.shaderIntegerDotProduct = 1;
+        dci.pNext = &dot_feat;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = &dot_ext_name;
+        VkResult r = vk.pCreateDevice(g_ctx.phys, &dci, nullptr, &g_ctx.dev);
+        if (r == VK_SUCCESS) {
+            g_ctx.integer_dot = true;
+        } else {
+            g_ctx.dev = 0;
+            dci.pNext = nullptr;
+            dci.enabledExtensionCount = 0;
+            dci.ppEnabledExtensionNames = nullptr;
+        }
+    }
+    if (!g_ctx.dev) {
+        ck(vk.pCreateDevice(g_ctx.phys, &dci, nullptr, &g_ctx.dev), "vkCreateDevice");
+    }
     vk.pGetDeviceQueue(g_ctx.dev, g_ctx.qfam, 0, &g_ctx.queue);
 
     /* descriptor set layout: 12 storage buffers */
@@ -833,6 +1088,7 @@ static void flush_init_uploads(Encoder* e) {
         vk.pCmdCopyBuffer(cb, e->init_stage.buf, p.dst, 1, &r);
     }
     ck(vk.pEndCommandBuffer(cb), "end flush");
+    flush_host_buf(e->init_stage);
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
@@ -874,21 +1130,6 @@ static Buf upload_persist(Encoder* e, const void* data, VkDeviceSize bytes) {
     return b;
 }
 
-static Buf upload_temp_device(Encoder* e, const void* data, VkDeviceSize bytes) {
-    if (bytes == 0) return Buf{};
-    Buf dst = create_buf(e, bytes, true, false);
-    Buf stage = create_buf(e, bytes, true, true);
-    memcpy(stage.host, data, (size_t)bytes);
-    if (!e->recording) throw VkErr{"upload_temp_device outside recording"};
-    VkBufferCopy r{};
-    r.srcOffset = stage.offset;
-    r.dstOffset = dst.offset;
-    r.size = bytes;
-    vk.pCmdCopyBuffer(e->cmd, stage.buf, dst.buf, 1, &r);
-    barrier_transfer_compute(e);
-    return dst;
-}
-
 /* --------------------------------------------------------------------------------------------- */
 /* encode arena (fixed slabs, linear bump with layer marks)                                      */
 
@@ -901,7 +1142,8 @@ static Buf arena_slab_buf(Encoder* e, VkDeviceSize size) {
 static Buf arena_alloc_f32(Encoder* e, VkDeviceSize elems) {
     VkDeviceSize bytes = elems * 4;
     if (bytes == 0) bytes = 16;
-    VkDeviceSize rounded = (bytes + 15) / 16 * 16;
+    VkDeviceSize off_align = g_ctx.min_storage_offset > 16 ? g_ctx.min_storage_offset : 16;
+    VkDeviceSize rounded = (bytes + off_align - 1) / off_align * off_align;
     VkDeviceSize cap = std::min<VkDeviceSize>(g_ctx.max_storage_range, 64ull << 20);
     if (cap < 16) cap = 16;
     for (;;) {
@@ -964,11 +1206,30 @@ static Encoder::DLinear upload_linear(Encoder* e, const VulkanLinearDesc& d) {
         if (d.k % 32 != 0) throw VkErr{"quant k must be a multiple of 32"};
         size_t cnt = (size_t)d.n * d.k;
         if (d.kind == 1) {
-            /* raw int8 row-major */
-            l.wq = upload_persist(e, d.wq, cnt);
+            /* Pack row-major int8 into 32-wide k blocks: [k/32][n][32 bytes]. */
+            size_t kb_n = (size_t)d.k / 32;
+            std::vector<uint8_t> blocked(cnt);
+            for (int row = 0; row < d.n; ++row) {
+                for (size_t kb = 0; kb < kb_n; ++kb) {
+                    memcpy(blocked.data() + (kb * d.n + row) * 32,
+                           d.wq + (size_t)row * d.k + kb * 32, 32);
+                }
+            }
+            l.wq = upload_persist(e, blocked.data(), cnt);
         } else if (d.kind == 2) {
-            /* row-major int4, two nibbles per byte */
-            l.wq = upload_persist(e, d.wq, cnt / 2);
+            /* Pack row-major int4 (two nibbles per byte) into 32-wide k blocks:
+             * [k/32][16 bytes per row]. */
+            size_t kb_n = (size_t)d.k / 32;
+            size_t bytes = cnt / 2;
+            std::vector<uint8_t> blocked(bytes);
+            size_t row_bytes = (size_t)d.k / 2;
+            for (int row = 0; row < d.n; ++row) {
+                const uint8_t* src = (const uint8_t*)d.wq + (size_t)row * row_bytes;
+                for (size_t kb = 0; kb < kb_n; ++kb) {
+                    memcpy(blocked.data() + (kb * d.n + row) * 16, src + kb * 16, 16);
+                }
+            }
+            l.wq = upload_persist(e, blocked.data(), bytes);
         } else {
             throw VkErr{"bad quant kind"};
         }
@@ -985,6 +1246,16 @@ static Encoder::DLinear upload_linear(Encoder* e, const VulkanLinearDesc& d) {
 /* dispatch helpers + operations (mirroring CUDA host)                                           */
 
 static inline uint32_t cdiv(int a, int b) { return (uint32_t)((a + b - 1) / b); }
+static bool quant_use_small(int m, int n) {
+    if (!g_ctx.integer_dot) return false;
+    uint64_t ctas = (uint64_t)cdiv(n, 64) * cdiv(m, 32);
+    return ctas <= 32u;
+}
+static bool quant_use_64(int m, int n) {
+    if (!g_ctx.integer_dot) return false;
+    uint64_t ctas = (uint64_t)cdiv(n, 64) * cdiv(m, 64);
+    return ctas >= 64u;
+}
 
 static Buf run_gemm_f32_nt(Encoder* e, const Buf& A, int lda, int aoff, const Buf& B, int ldb,
                            int boff, const Buf& bias, bool has_bias, const Buf& residual,
@@ -999,7 +1270,10 @@ static Buf run_gemm_f32_nt(Encoder* e, const Buf& A, int lda, int aoff, const Bu
     pc.v[13] = has_bias ? 1 : 0; pc.v[14] = act; pc.v[15] = has_res ? 1 : 0;
     pc.v[16] = (qout.buf && sout.buf) ? 1 : 0;
     Buf bufs[7] = {A, B, has_bias ? bias : Buf{}, has_res ? residual : Buf{}, C, qout, sout};
-    dispatch(e, SH_gemm_f32_nt, cdiv(n, 64), cdiv(m, 64), (uint32_t)batch,
+    bool vec4ok = ((lda | ldb | aoff | boff | abatch_off | bbatch_off) & 3) == 0 &&
+                  (A.offset & 15) == 0 && (B.offset & 15) == 0;
+    dispatch(e, vec4ok ? SH_gemm_f32_ntv : SH_gemm_f32_nt, cdiv(n, 64), cdiv(m, 64),
+             (uint32_t)batch,
              {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6]}, pc);
     return C;
 }
@@ -1014,9 +1288,16 @@ static Buf run_gemm_f32_nn(Encoder* e, const Buf& A, int lda, const Buf& B, int 
     pc.v[5] = m; pc.v[6] = n; pc.v[7] = k;
     pc.v[8] = abatch_off; pc.v[9] = bbatch_off; pc.v[10] = cbatch_off;
     pc.v[11] = mul_stride; pc.v[12] = mul_off; pc.v[13] = mul.buf ? 1 : 0; pc.v[14] = batch;
-    pc.v[15] = (qout.buf && sout.buf) ? 1 : 0;
+    bool qflag = (qout.buf && sout.buf);
+    pc.v[15] = qflag ? 1 : 0;
     Buf bufs[6] = {A, B, C, mul, qout, sout};
-    dispatch(e, SH_gemm_f32_nn, cdiv(n, 64), cdiv(m, 64), (uint32_t)batch,
+    bool narrow = n <= 16 && !qflag && !mul.buf;
+    bool vec16ok = ((lda | abatch_off) & 3) == 0 && (A.offset & 15) == 0;
+    bool vec64ok = ((lda | ldb | boff | abatch_off | bbatch_off) & 3) == 0 &&
+                   (A.offset & 15) == 0 && (B.offset & 15) == 0;
+    int nsh = narrow ? (vec16ok ? SH_gemm_f32_nn16v32 : SH_gemm_f32_nn16)
+                     : (vec64ok ? SH_gemm_f32_nnv : SH_gemm_f32_nn);
+    dispatch(e, nsh, cdiv(n, narrow ? 16 : 64), cdiv(m, 64), (uint32_t)batch,
              {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5]}, pc);
     return C;
 }
@@ -1053,10 +1334,34 @@ static Buf quant_gemm_apply(Encoder* e, const Encoder::DLinear& L, int m, const 
     pc.v[9] = L.kind;
     pc.v[10] = (qout.buf && sout.buf) ? 1 : 0;
     Buf bufs[11] = {aq, as, L.wq, L.ws, L.bias, residual, orig, bypass, out, qout, sout};
-    dispatch(e, SH_gemm_quant, cdiv(L.n, 64), cdiv(m, 32), 1,
-             {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
-              bufs[8], bufs[9], bufs[10]},
-             pc);
+    bool qflag = qout.buf && sout.buf;
+    if (quant_use_small(m, L.n)) {
+        if (qflag) {
+            dispatch(e, SH_gemm_quant_dp4a_m8q, cdiv(L.n, 64), cdiv(m, 8), 1,
+                     {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+                      bufs[8], bufs[9], bufs[10]},
+                     pc);
+        } else {
+            dispatch(e, SH_gemm_quant_dp4a_m8, cdiv(L.n, 16), cdiv(m, 8), 1,
+                     {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+                      bufs[8]},
+                     pc);
+        }
+    } else {
+        bool big64 = quant_use_64(m, L.n);
+        int qsh;
+        if (!g_ctx.integer_dot) {
+            qsh = SH_gemm_quant;
+        } else if (big64) {
+            qsh = SH_gemm_quant_dp4a64;
+        } else {
+            qsh = SH_gemm_quant_dp4a;
+        }
+        dispatch(e, qsh, cdiv(L.n, 64), cdiv(m, big64 ? 64 : 32), 1,
+                 {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+                  bufs[8], bufs[9], bufs[10]},
+                 pc);
+    }
     return out;
 }
 
@@ -1109,16 +1414,21 @@ static Buf linear_apply(Encoder* e, const Encoder::DLinear& L, const Buf& x, int
 }
 
 static void run_biasnorm(Encoder* e, const Buf& x, const Buf& bias, const Buf& aux1,
-                         const Buf& aux2, const Buf& out, int rows, int d, float scale, int mode) {
+                         const Buf& aux2, const Buf& out, int rows, int d, float scale, int mode,
+                         const Buf& qout = Buf{}, const Buf& sout = Buf{}) {
     PC pc{};
     pc.v[0] = rows; pc.v[1] = d;
     int bits; memcpy(&bits, &scale, 4); pc.v[2] = bits;
     pc.v[3] = mode;
-    dispatch(e, SH_biasnorm, (uint32_t)rows, 1, 1, {x, bias, aux1, aux2, out}, pc);
+    pc.v[4] = (qout.buf && sout.buf) ? 1 : 0;
+    dispatch(e, SH_biasnorm, (uint32_t)rows, 1, 1,
+             {x, bias, aux1, aux2, out, qout, sout}, pc);
 }
 
 static void run_layer(Encoder* e, const Encoder::DLayer& L, const Buf& xin_in, int t,
-                      const Buf& pe, int pos_dim) {
+                      const Buf& pe, int pos_dim, const Buf* pre_q = nullptr,
+                      const Buf* pre_s = nullptr, const Buf* norm_q = nullptr,
+                      const Buf* norm_s = nullptr) {
     (void)pos_dim;
     Encoder::ArenaPos mark = e->arena_cur;
     Buf xin = xin_in;
@@ -1172,13 +1482,22 @@ static void run_layer(Encoder* e, const Encoder::DLayer& L, const Buf& xin_in, i
                    L.ff1.inp.k == dim && at.in_proj.group == L.ff1.inp.group &&
                    at.in_proj.k > 0 && at.in_proj.group > 0 && t > 0;
     Buf y;
+    bool use_pre_q = pre_q && pre_s && pre_q->buf && pre_s->buf && share_x &&
+                     at.in_proj.group == 64 && L.ff1.inp.group == 64;
     if (share_x) {
-        int ng = at.in_proj.k / at.in_proj.group;
-        quant_act(e, x, t, at.in_proj.k, at.in_proj.group, ng, qb, sb);
-        y = linear_apply_ex(e, at.in_proj, x, t, none, none, 0, none, none, &qb, &sb);
-        hq = qb;
-        hs = sb;
-        have_q = true;
+        if (use_pre_q) {
+            hq = *pre_q;
+            hs = *pre_s;
+            have_q = true;
+            y = linear_apply_ex(e, at.in_proj, x, t, none, none, 0, none, none, &hq, &hs);
+        } else {
+            int ng = at.in_proj.k / at.in_proj.group;
+            quant_act(e, x, t, at.in_proj.k, at.in_proj.group, ng, qb, sb);
+            y = linear_apply_ex(e, at.in_proj, x, t, none, none, 0, none, none, &qb, &sb);
+            hq = qb;
+            hs = sb;
+            have_q = true;
+        }
     } else {
         y = linear_apply(e, at.in_proj, x, t);
         have_q = false;
@@ -1194,7 +1513,9 @@ static void run_layer(Encoder* e, const Encoder::DLayer& L, const Buf& xin_in, i
         PC pc{};
         pc.v[0] = wstride; pc.v[1] = qdim; pc.v[2] = heads; pc.v[3] = pd;
         pc.v[4] = t; pc.v[5] = tk; pc.v[6] = wpad;
-        dispatch(e, SH_attn_pos_softmax, (uint32_t)(heads * t), 1, 1, {wts, y, p}, pc);
+        int soft_sh = (tk > 2048 && tk <= 4096) ? SH_attn_pos_softmax256
+                                                : SH_attn_pos_softmax;
+        dispatch(e, soft_sh, (uint32_t)(heads * t), 1, 1, {wts, y, p}, pc);
     }
 
     /* ff1 */
@@ -1247,20 +1568,49 @@ static void run_layer(Encoder* e, const Encoder::DLayer& L, const Buf& xin_in, i
         int k = cv.kernel;
         int lp = k / 2;
         Buf z = apply_lin(cv.inp, x, none, 0, none, none, true, false, cv.inp);
-        Buf pad = arena_alloc_f32(e, (VkDeviceSize)(t + 2 * lp) * d);
-        {
+        bool fused_conv = k <= 32;
+        Buf pad;
+        if (!fused_conv) {
+            pad = arena_alloc_f32(e, (VkDeviceSize)(t + 2 * lp) * d);
             PC pc{};
             pc.v[0] = t; pc.v[1] = d; pc.v[2] = lp;
             dispatch(e, SH_gate_pad, cdiv(d, 64), cdiv(t + 2 * lp, 4), 1, {z, pad}, pc);
         }
-        Buf yo = arena_alloc_f32(e, (VkDeviceSize)t * d);
+        bool qconv = cv.out.kind != 0 && cv.out.k == d && cv.out.group == 64 &&
+                     d > 0 && (d % 64) == 0;
+        Buf yo, conv_q, conv_s;
+        if (qconv) {
+            conv_q = qa;
+            conv_s = sa;
+            require_quant_bufs(conv_q, conv_s, t, d, 64, d / 64);
+        } else {
+            yo = arena_alloc_f32(e, (VkDeviceSize)t * d);
+        }
         {
             PC pc{};
             pc.v[0] = t; pc.v[1] = d; pc.v[2] = k; pc.v[3] = lp;
-            dispatch(e, SH_conv_dw_swoosh, cdiv(d, 64), cdiv(t, 4), 1,
-                     {pad, cv.causal_w, cv.causal_b, cv.chunk_w, cv.chunk_b, cv.scale, yo}, pc);
+            pc.v[4] = qconv ? 1 : 0;
+            if (fused_conv) {
+                dispatch(e, SH_conv_dw_swoosh_fused, cdiv(d, 64), cdiv(t, 8), 1,
+                         {z, cv.causal_w, cv.causal_b, cv.chunk_w, cv.chunk_b, cv.scale, yo,
+                          qconv ? conv_q : Buf{}, qconv ? conv_s : Buf{}},
+                         pc);
+            } else {
+                dispatch(e, SH_conv_dw_swoosh, cdiv(d, 64), cdiv(t, 4), 1,
+                         {pad, cv.causal_w, cv.causal_b, cv.chunk_w, cv.chunk_b, cv.scale, yo,
+                          qconv ? conv_q : Buf{}, qconv ? conv_s : Buf{}},
+                         pc);
+            }
         }
-        x = apply_lin(cv.out, yo, x, 0, none, none, false, true, next_after);
+        if (qconv) {
+            hq = conv_q;
+            hs = conv_s;
+            have_q = true;
+            Buf empty;
+            x = apply_lin(cv.out, empty, x, 0, none, none, true, true, next_after);
+        } else {
+            x = apply_lin(cv.out, yo, x, 0, none, none, false, true, next_after);
+        }
     };
     conv_add(L.conv1, L.ff2.inp);
 
@@ -1288,7 +1638,13 @@ static void run_layer(Encoder* e, const Encoder::DLayer& L, const Buf& xin_in, i
     }
 
     /* fused BiasNorm + final bypass, written back into xin (matches CUDA) */
-    run_biasnorm(e, x, L.norm_bias, xin, L.bypass, xin, t, dim, L.norm_scale, 1);
+    bool norm_emit = norm_q && norm_s && norm_q->buf && norm_s->buf && dim > 0 &&
+                     dim <= 512 && (dim % 64) == 0;
+    if (norm_emit)
+        run_biasnorm(e, x, L.norm_bias, xin, L.bypass, xin, t, dim, L.norm_scale, 1, *norm_q,
+                     *norm_s);
+    else
+        run_biasnorm(e, x, L.norm_bias, xin, L.bypass, xin, t, dim, L.norm_scale, 1);
     e->arena_cur = mark;
     (void)wstride;
 }
@@ -1348,9 +1704,26 @@ extern "C" {
 
 const char* tinyasr_vulkan_last_error(void) { return g_err; }
 
+static bool is_dot_shader(int shader) {
+    return shader == SH_gemm_quant_dp4a || shader == SH_gemm_quant_dp4a_m8 ||
+           shader == SH_gemm_quant_dp4a_m8q || shader == SH_gemm_quant_dp4a64;
+}
+
 void* tinyasr_vulkan_new(void) {
     try {
         init_ctx();
+        for (int i = 0; i < SH_COUNT; ++i) {
+            if (is_dot_shader(i) && !g_ctx.integer_dot) continue;
+            try {
+                get_pipeline(i);
+            } catch (const VkErr&) {
+                if (is_dot_shader(i)) {
+                    g_ctx.integer_dot = false;
+                    continue;
+                }
+                throw;
+            }
+        }
         Encoder* e = new Encoder();
         VkCommandPoolCreateInfo pci{};
         pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -1367,6 +1740,13 @@ void* tinyasr_vulkan_new(void) {
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         ck(vk.pCreateFence(dev(), &fci, nullptr, &e->fence), "vkCreateFence");
+        if (vk_prof_on() && g_ctx.timestamps) {
+            VkQueryPoolCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qci.queryCount = Encoder::PROF_QUERIES;
+            ck(vk.pCreateQueryPool(dev(), &qci, nullptr, &e->qpool), "vkCreateQueryPool");
+        }
         return (void*)e;
     } catch (const VkErr& ex) {
         set_error("%s", ex.msg.c_str());
@@ -1396,6 +1776,7 @@ void tinyasr_vulkan_free(void* enc) {
             if (p->mem) vk.pFreeMemory(dev(), p->mem, nullptr);
             delete p;
         }
+        if (e->qpool) vk.pDestroyQueryPool(dev(), e->qpool, nullptr);
         if (e->fence) vk.pDestroyFence(dev(), e->fence, nullptr);
         if (e->cmdpool) vk.pDestroyCommandPool(dev(), e->cmdpool, nullptr);
         for (auto* s : e->stacks) delete s;
@@ -1631,6 +2012,12 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         ck(vk.pBeginCommandBuffer(e->cmd, &bi), "begin cmd");
         e->recording = true;
+        /* Make persistent weight/parameter uploads visible to compute on every encode. */
+        barrier_transfer_compute(e);
+        e->prof_query = 0;
+        e->prof_ids.clear();
+        e->prof_keys.clear();
+        if (e->qpool) vk.pCmdResetQueryPool(e->cmd, e->qpool, 0, Encoder::PROF_QUERIES);
 
         int p_t2 = conv_embed_t2(t_feats);
         size_t need_q = 0, need_s = 0;
@@ -1642,7 +2029,47 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
         e->scratch_q1 = create_buf(e, need_q, true, false);
         e->scratch_s1 = create_buf(e, need_s * 4, true, false);
 
-        Buf df = upload_temp_device(e, feats, (VkDeviceSize)t_feats * 80 * 4);
+        /* Batch feature + per-stack positional-encoding uploads into one copy/barrier. */
+        std::vector<const void*> up_src;
+        std::vector<VkDeviceSize> up_bytes;
+        up_src.push_back(feats);
+        up_bytes.push_back((VkDeviceSize)t_feats * 80 * 4);
+        std::vector<int> pe_slot(n_stacks, -1);
+        for (int s = 0; s < n_stacks; ++s) {
+            int ds = e->stacks[s]->ds;
+            int tl = ds == 1 ? p_t2 : (p_t2 + ds - 1) / ds;
+            int np = tl > 0 ? 2 * tl - 1 : 0;
+            if (np > 0 && pe_by_stack[s]) {
+                pe_slot[s] = (int)up_src.size();
+                up_src.push_back(pe_by_stack[s]);
+                up_bytes.push_back((VkDeviceSize)np * e->pos_dim * 4);
+            }
+        }
+        VkDeviceSize up_align = g_ctx.min_storage_offset > 16 ? g_ctx.min_storage_offset : 16;
+        std::vector<VkDeviceSize> up_off(up_src.size(), 0);
+        VkDeviceSize up_total = 0;
+        for (size_t i = 0; i < up_src.size(); ++i) {
+            up_off[i] = (up_total + up_align - 1) / up_align * up_align;
+            up_total = up_off[i] + up_bytes[i];
+        }
+        Buf up_dst = create_buf(e, up_total, true, false);
+        Buf up_stage = create_buf(e, up_total, true, true);
+        for (size_t i = 0; i < up_src.size(); ++i)
+            memcpy(up_stage.host + up_off[i], up_src[i], (size_t)up_bytes[i]);
+        flush_host_buf(up_stage);
+        {
+            VkBufferCopy r{};
+            r.srcOffset = up_stage.offset;
+            r.dstOffset = up_dst.offset;
+            r.size = up_total;
+            vk.pCmdCopyBuffer(e->cmd, up_stage.buf, up_dst.buf, 1, &r);
+            barrier_transfer_compute(e);
+        }
+        Buf df = slice_buf(up_dst, up_off[0] / 4, up_bytes[0] / 4);
+        std::vector<Buf> pe_dev(n_stacks);
+        for (int s = 0; s < n_stacks; ++s)
+            if (pe_slot[s] >= 0)
+                pe_dev[s] = slice_buf(up_dst, up_off[pe_slot[s]] / 4, up_bytes[pe_slot[s]] / 4);
 
         /* embed */
         const auto& em = e->embed;
@@ -1673,22 +2100,27 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
             Buf zb = linear_apply_ex(e, em.pw2, h, m19, none, mid, 0, none, none);
             Buf fin = linear_apply(e, em.out, zb, t2);
             Buf lang_slice = slice_buf(e->lang_vec, (VkDeviceSize)lang * e->d0, e->d0);
-            run_biasnorm(e, fin, em.norm_bias, lang_slice, none, fin, t2, e->d0, em.norm_scale, 2);
+            auto accepts_pre = [](const Encoder::DLayer& lay, int dim, int t) {
+                return lay.attn.in_proj.kind != 0 && lay.ff1.inp.kind != 0 &&
+                       lay.attn.in_proj.k == dim && lay.ff1.inp.k == dim &&
+                       lay.attn.in_proj.group == 64 && lay.ff1.inp.group == 64 &&
+                       dim > 0 && dim <= 512 && (dim % 64) == 0 && t > 0;
+            };
+            bool embed_pre = false;
+            /* Pre-quantized layer input is kept in scratch_q1/s1 so an in-layer
+             * quant_act (e.g. a quantized positional projection) can use scratch_q/s. */
+            if (!e->stacks.empty() && !e->stacks[0]->layers.empty() &&
+                e->stacks[0]->ds == 1 && e->stacks[0]->dim == e->d0 &&
+                accepts_pre(e->stacks[0]->layers[0], e->d0, t2)) {
+                run_biasnorm(e, fin, em.norm_bias, lang_slice, none, fin, t2, e->d0,
+                             em.norm_scale, 2, e->scratch_q1, e->scratch_s1);
+                embed_pre = true;
+            } else {
+                run_biasnorm(e, fin, em.norm_bias, lang_slice, none, fin, t2, e->d0,
+                             em.norm_scale, 2);
+            }
             int tc = t2;
             if (tc != p_t2) throw VkErr{"embed shape mismatch"};
-
-            std::vector<Buf> pe_dev;
-            pe_dev.reserve(n_stacks);
-            for (int s = 0; s < n_stacks; ++s) {
-                int ds = e->stacks[s]->ds;
-                int tl = ds == 1 ? tc : (tc + ds - 1) / ds;
-                int np = tl > 0 ? 2 * tl - 1 : 0;
-                if (np > 0 && pe_by_stack[s])
-                    pe_dev.push_back(upload_temp_device(e, pe_by_stack[s],
-                                                        (VkDeviceSize)np * e->pos_dim * 4));
-                else
-                    pe_dev.push_back(Buf{});
-            }
 
             Buf cur = fin;
             int cd = e->stacks[0]->dim;
@@ -1704,17 +2136,22 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
                     cd = st->dim;
                 }
                 int ds = st->ds;
+                bool pre_valid = (si == 0 && embed_pre && ds == 1);
                 if (ds == 1) {
-                    for (const auto& layer : st->layers)
-                        run_layer(e, layer, cur, tc, pe_dev[si], e->pos_dim);
+                    for (size_t li = 0; li < st->layers.size(); ++li) {
+                        const auto& layer = st->layers[li];
+                        bool use_pre = pre_valid && accepts_pre(layer, st->dim, tc);
+                        bool emit_next = li + 1 < st->layers.size() &&
+                                         accepts_pre(st->layers[li + 1], st->dim, tc);
+                        run_layer(e, layer, cur, tc, pe_dev[si], e->pos_dim,
+                                  use_pre ? &e->scratch_q1 : nullptr,
+                                  use_pre ? &e->scratch_s1 : nullptr,
+                                  emit_next ? &e->scratch_q1 : nullptr,
+                                  emit_next ? &e->scratch_s1 : nullptr);
+                        pre_valid = emit_next;
+                    }
                 } else {
                     int dt = (tc + ds - 1) / ds;
-                    Buf orig = arena_alloc_f32(e, (VkDeviceSize)tc * st->dim);
-                    {
-                        PC pc{};
-                        pc.v[0] = tc * st->dim;
-                        dispatch(e, SH_copy_f32, cdiv(tc * st->dim, 256), 1, 1, {orig, cur}, pc);
-                    }
                     Buf yd = arena_alloc_f32(e, (VkDeviceSize)dt * st->dim);
                     {
                         PC pc{};
@@ -1722,14 +2159,25 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
                         dispatch(e, SH_downsample, cdiv(dt * st->dim, 256), 1, 1,
                                  {cur, st->down, yd}, pc);
                     }
-                    for (const auto& layer : st->layers)
-                        run_layer(e, layer, yd, dt, pe_dev[si], e->pos_dim);
+                    bool pre_d = false;
+                    for (size_t li = 0; li < st->layers.size(); ++li) {
+                        const auto& layer = st->layers[li];
+                        bool use_pre = pre_d && accepts_pre(layer, st->dim, dt);
+                        bool emit_next = li + 1 < st->layers.size() &&
+                                         accepts_pre(st->layers[li + 1], st->dim, dt);
+                        run_layer(e, layer, yd, dt, pe_dev[si], e->pos_dim,
+                                  use_pre ? &e->scratch_q1 : nullptr,
+                                  use_pre ? &e->scratch_s1 : nullptr,
+                                  emit_next ? &e->scratch_q1 : nullptr,
+                                  emit_next ? &e->scratch_s1 : nullptr);
+                        pre_d = emit_next;
+                    }
                     Buf up = arena_alloc_f32(e, (VkDeviceSize)tc * st->dim);
                     {
                         PC pc{};
                         pc.v[0] = tc; pc.v[1] = st->dim; pc.v[2] = ds;
                         dispatch(e, SH_upsample_bypass, cdiv(tc * st->dim, 256), 1, 1,
-                                 {orig, yd, st->combine, up}, pc);
+                                 {cur, yd, st->combine, up}, pc);
                     }
                     cur = up;
                 }
@@ -1785,6 +2233,7 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
             rc.dstOffset = e->out_stage.offset;
             rc.size = (VkDeviceSize)te * od * 4;
             vk.pCmdCopyBuffer(e->cmd, final_out.buf, e->out_stage.buf, 1, &rc);
+            barrier_transfer_host(e);
             /* wait for copy; end command buffer */
             ck(vk.pEndCommandBuffer(e->cmd), "end cmd");
             e->recording = false;
@@ -1802,11 +2251,17 @@ int tinyasr_vulkan_encode_begin(void* enc, const float* feats, int t_feats, int 
             return 1;
         }
     } catch (const VkErr& ex) {
-        e->recording = false;
+        if (e->recording) {
+            vk.pEndCommandBuffer(e->cmd);
+            e->recording = false;
+        }
         set_error("%s", ex.msg.c_str());
         return 0;
     } catch (const std::exception& ex) {
-        e->recording = false;
+        if (e->recording) {
+            vk.pEndCommandBuffer(e->cmd);
+            e->recording = false;
+        }
         set_error("%s", ex.what());
         return 0;
     }
@@ -1827,6 +2282,31 @@ int tinyasr_vulkan_encode_end(void* enc, const float** out_ptr, int* out_t) {
     try {
         if (!e || !e->pending) throw VkErr{"no pending encode"};
         ck(vk.pWaitForFences(dev(), 1, &e->fence, 1, UINT64_MAX), "wait encode");
+        invalidate_host_buf(e->out_stage);
+        if (e->qpool && e->prof_query > 0) {
+            e->prof_stamps.resize(e->prof_query);
+            ck(vk.pGetQueryPoolResults(dev(), e->qpool, 0, e->prof_query,
+                                       e->prof_query * sizeof(uint64_t), e->prof_stamps.data(),
+                                       sizeof(uint64_t),
+                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+               "vkGetQueryPoolResults");
+            double ns_per_tick = (double)g_ctx.timestamp_period;
+            for (size_t i = 0; i < e->prof_ids.size(); ++i) {
+                uint64_t a = e->prof_stamps[2 * i], b = e->prof_stamps[2 * i + 1];
+                if (b < a) continue;
+                double ms = (double)(b - a) * ns_per_tick / 1.0e6;
+                int id = e->prof_ids[i];
+                g_prof.shader_ms[id] += ms;
+                g_prof.shader_count[id] += 1;
+                if (i < e->prof_keys.size()) {
+                    auto& st = g_prof.shapes[e->prof_keys[i]];
+                    st.ms += ms;
+                    st.n += 1;
+                }
+                g_prof.gpu_total_ms += ms;
+                g_prof.gpu_samples += 1;
+            }
+        }
         size_t n = (size_t)e->out_t * e->out_d;
         e->out_host.resize(n);
         memcpy(e->out_host.data(), e->out_stage.host, n * 4);

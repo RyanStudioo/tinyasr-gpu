@@ -14,7 +14,9 @@ extern "C" {
 /* kind = 0: f32 weights (wf: n x k), kind = 1: int8 row-major weights
  * (wq: n x k), kind = 2: int4 row-major weights, two two's-complement codes per
  * byte (low nibble = even k, wq: n x k / 2); kind 1/2 have f32 group scales
- * transposed to [k/group][n] (ws) and k a multiple of 32. bias: n floats or NULL. */
+ * transposed to [k/group][n] (ws) and k a multiple of 32. bias: n floats or NULL.
+ * The host repacks kind 1/2 into 32-wide k blocks ([k/32][n][32 bytes] or
+ * [k/32][n][16 bytes]) before upload. */
 typedef struct {
     int kind;
     int n;
