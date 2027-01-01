@@ -17,10 +17,59 @@ layout(set = 0, binding = 8) buffer BOut { float out_[]; };
 layout(set = 0, binding = 9) buffer BQOut { uint qout[]; };
 layout(set = 0, binding = 10) buffer BSOut { float sout[]; };
 
-shared int sA[8][9];
-shared int sW[64][9];
+shared int sA[2][8][9];
+shared int sW[2][64][9];
 shared float shmax[8][64];
 shared uint scode[8][64];
+
+void load_m8q_chunk(int kb, int tile_m, int tile_n, int m, int n, int tid, int wkind,
+                    out uint a, out uint w0, out uint w1) {
+    a = 0u;
+    if (tid < 64) {
+        int lr = tid >> 3;
+        int wi = tid & 7;
+        int gr = tile_m + lr;
+        if (gr < m) a = aq[(kb * m + gr) * 8 + wi];
+    }
+    if (wkind == 2) {
+        int lc = tid >> 2;
+        int wi = tid & 3;
+        int gc = tile_n + lc;
+        w0 = (gc < n) ? wq[(kb * n + gc) * 4 + wi] : 0u;
+        w1 = 0u;
+    } else {
+        int idx0 = tid;
+        int idx1 = tid + 256;
+        int lc0 = idx0 >> 3, wj0 = idx0 & 7;
+        int lc1 = idx1 >> 3, wj1 = idx1 & 7;
+        int gc0 = tile_n + lc0;
+        int gc1 = tile_n + lc1;
+        w0 = (gc0 < n) ? wq[(kb * n + gc0) * 8 + wj0] : 0u;
+        w1 = (gc1 < n) ? wq[(kb * n + gc1) * 8 + wj1] : 0u;
+    }
+}
+
+void store_m8q_chunk(uint a, uint w0, uint w1, int tid, int wkind, int stage) {
+    if (tid < 64) sA[stage][tid >> 3][tid & 7] = int(a);
+    if (wkind == 2) {
+        int lc = tid >> 2;
+        int wi = tid & 3;
+        for (int h = 0; h < 2; ++h) {
+            uint pack = 0u;
+            for (int q = 0; q < 4; ++q) {
+                uint nib = (w0 >> uint(4 * (h * 4 + q))) & 15u;
+                int sv = (int(nib) ^ 8) - 8;
+                pack |= uint((sv << 4) & 255) << uint(8 * q);
+            }
+            sW[stage][lc][wi * 2 + h] = int(pack);
+        }
+    } else {
+        int idx0 = tid;
+        int idx1 = tid + 256;
+        sW[stage][idx0 >> 3][idx0 & 7] = int(w0);
+        sW[stage][idx1 >> 3][idx1 & 7] = int(w1);
+    }
+}
 
 void main() {
     int lx = int(gl_LocalInvocationID.x);
@@ -40,54 +89,25 @@ void main() {
     int d0 = 0, d1 = 0;
     float f0 = 0.0, f1 = 0.0;
 
+    uint ca, cw0, cw1;
+    load_m8q_chunk(0, tile_m, tile_n, m, n, tid, wkind, ca, cw0, cw1);
+    store_m8q_chunk(ca, cw0, cw1, tid, wkind, 0);
+    barrier();
+    int stage = 0;
+    int r0l = ly * 2;
     for (int k0 = 0; k0 < k; k0 += 32) {
-        int kb = k0 >> 5;
-        if (tid < 64) {
-            int lr = tid >> 3;
-            int wi = tid & 7;
-            int gr = tile_m + lr;
-            uint word = 0u;
-            if (gr < m) word = aq[(kb * m + gr) * 8 + wi];
-            sA[lr][wi] = int(word);
-        }
-        if (wkind == 2) {
-            int lc = tid >> 2;
-            int wi = tid & 3;
-            int gc = tile_n + lc;
-            uint word = 0u;
-            if (gc < n) word = wq[(kb * n + gc) * 4 + wi];
-            for (int h = 0; h < 2; ++h) {
-                uint pack = 0u;
-                for (int q = 0; q < 4; ++q) {
-                    uint nib = (word >> uint(4 * (h * 4 + q))) & 15u;
-                    int sv = (int(nib) ^ 8) - 8;
-                    pack |= uint((sv << 4) & 255) << uint(8 * q);
-                }
-                sW[lc][wi * 2 + h] = int(pack);
-            }
-        } else {
-            for (int it = 0; it < 2; ++it) {
-                int idx = tid + it * 256;
-                int lc = idx >> 3;
-                int wi = idx & 7;
-                int gc = tile_n + lc;
-                uint word = 0u;
-                if (gc < n) word = wq[(kb * n + gc) * 8 + wi];
-                sW[lc][wi] = int(word);
-            }
-        }
-        barrier();
-
-        int r0l = ly * 2;
+        int nk0 = k0 + 32;
+        bool hasnext = nk0 < k;
+        uint na, nw0, nw1;
+        if (hasnext)
+            load_m8q_chunk(nk0 >> 5, tile_m, tile_n, m, n, tid, wkind, na, nw0, nw1);
         for (int kw = 0; kw < 8; ++kw) {
-            int a0 = sA[r0l][kw];
-            int a1 = sA[r0l + 1][kw];
-            int w = sW[lx][kw];
+            int a0 = sA[stage][r0l][kw];
+            int a1 = sA[stage][r0l + 1][kw];
+            int w = sW[stage][lx][kw];
             d0 = (d0 + dotPacked4x8EXT(a0, w));
             d1 = (d1 + dotPacked4x8EXT(a1, w));
         }
-        barrier();
-
         if (((k0 + 32) % g) == 0) {
             int c = k0 / g;
             float sw = ws[c * n + min(col, n - 1)];
@@ -95,6 +115,12 @@ void main() {
             f1 = fma(float(d1), as_[c * m + min(row1, m - 1)] * sw, f1);
             d0 = 0;
             d1 = 0;
+        }
+        if (hasnext) {
+            int ns = stage ^ 1;
+            store_m8q_chunk(na, nw0, nw1, tid, wkind, ns);
+            barrier();
+            stage = ns;
         }
     }
 
@@ -109,7 +135,7 @@ void main() {
             float o = orig[oi];
             v0 = o + (v0 - o) * bypass[col];
         }
-        out_[oi] = v0;
+        if (qflag == 1) out_[oi] = v0;
     }
     if (row1 < m && col < n) {
         v1 = f1;
@@ -121,11 +147,10 @@ void main() {
             float o = orig[oi];
             v1 = o + (v1 - o) * bypass[col];
         }
-        out_[oi] = v1;
+        if (qflag == 1) out_[oi] = v1;
     }
     if (qflag == 0) return;
 
-    int r0l = ly * 2;
     shmax[r0l][lx] = (row0 < m && col < n) ? abs(v0) : 0.0;
     shmax[r0l + 1][lx] = (row1 < m && col < n) ? abs(v1) : 0.0;
     barrier();

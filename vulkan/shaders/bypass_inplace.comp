@@ -7,10 +7,10 @@ layout(set = 0, binding = 2) buffer BS { float scale[]; };
 
 void main() {
     int rows = pc.v[0], d = pc.v[1];
-    int n = int(rows) * int(d);
-    int i = int(gl_GlobalInvocationID.x);
-    if (i >= n) return;
-    int c = int(i % d);
+    int c = int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x);
+    int r = int(gl_WorkGroupID.y);
+    if (r >= rows || c >= d) return;
+    int i = r * int(d) + c;
     float o = orig[i];
     float s = scale[c];
     x[i] = o + (x[i] - o) * s;

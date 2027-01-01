@@ -7,6 +7,7 @@ layout(set = 0, binding = 1) buffer BY { float y[]; };
 layout(set = 0, binding = 2) buffer BP { float p[]; };
 
 shared float sh[256];
+shared float shsum[256];
 shared float sy[64];
 
 void main() {
@@ -64,15 +65,19 @@ void main() {
     }
     sh[tid] = lmax;
     barrier();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            float o = sh[tid + st];
-            if (o > sh[tid]) sh[tid] = o;
-        }
-        barrier();
+    if (tid < 16) {
+        float v[16];
+        for (int k = 0; k < 16; ++k) v[k] = sh[tid + k * 16];
+        for (int st = 8; st > 0; st >>= 1)
+            for (int k = 0; k < st; ++k) v[k] = max(v[k], v[k + st]);
+        sh[tid] = v[0];
     }
-    float maxv = sh[0];
     barrier();
+    float mv[16];
+    for (int k = 0; k < 16; ++k) mv[k] = sh[k];
+    for (int st = 8; st > 0; st >>= 1)
+        for (int k = 0; k < st; ++k) mv[k] = max(mv[k], mv[k + st]);
+    float maxv = mv[0];
     float sum = 0.0;
     for (int e = 0; e < 16; ++e) {
         int j = tid + e * 256;
@@ -82,14 +87,21 @@ void main() {
             sum += ev;
         }
     }
-    barrier();
     sh[tid] = sum;
     barrier();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) sh[tid] += sh[tid + st];
-        barrier();
+    if (tid < 16) {
+        float v[16];
+        for (int k = 0; k < 16; ++k) v[k] = sh[tid + k * 16];
+        for (int st = 8; st > 0; st >>= 1)
+            for (int k = 0; k < st; ++k) v[k] = v[k] + v[k + st];
+        sh[tid] = v[0];
     }
-    float inv = 1.0 / sh[0];
+    barrier();
+    float svec[16];
+    for (int k = 0; k < 16; ++k) svec[k] = sh[k];
+    for (int st = 8; st > 0; st >>= 1)
+        for (int k = 0; k < st; ++k) svec[k] = svec[k] + svec[k + st];
+    float inv = 1.0 / svec[0];
     for (int e = 0; e < 16; ++e) {
         int j = tid + e * 256;
         if (j < tk) wts[rowbase + j] = sv[e] * inv;

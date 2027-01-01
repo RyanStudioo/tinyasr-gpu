@@ -10,9 +10,34 @@ layout(set = 0, binding = 4) buffer BQOut { uint qout[]; };
 layout(set = 0, binding = 5) buffer BSOut { float sout[]; };
 
 // 64x64 output tile, BK=16 stage, 16x16 threads each computing 4x4 outputs.
-shared float sA[64][17];
-shared float sB[16][65];
+// Double-buffered stages hide global-memory latency behind compute and
+// remove one barrier per k iteration.
+shared float sA[2][64][17];
+shared float sB[2][16][65];
 shared uint sb[64][16];
+
+void load_nnv_tile(int tile_m, int tile_n, int lr, int chunk, int lk, int bchunk, int k0,
+                   int m, int n, int k, int abase_h, int lda, int bbase_col, int ldb,
+                   out vec4 va, out vec4 vb) {
+    int gr = tile_m + lr;
+    int c0 = k0 + chunk * 4;
+    va = vec4(0.0);
+    if (gr < m && c0 < k) {
+        va = A4[(abase_h + gr * lda + c0) >> 2];
+        if (c0 + 1 >= k) va.y = 0.0;
+        if (c0 + 2 >= k) va.z = 0.0;
+        if (c0 + 3 >= k) va.w = 0.0;
+    }
+    int gcol = tile_n + bchunk * 4;
+    int gk2 = k0 + lk;
+    vb = vec4(0.0);
+    if (gk2 < k && gcol < n) {
+        vb = B4[(gk2 * ldb + bbase_col + gcol) >> 2];
+        if (gcol + 1 >= n) vb.y = 0.0;
+        if (gcol + 2 >= n) vb.z = 0.0;
+        if (gcol + 3 >= n) vb.w = 0.0;
+    }
+}
 
 void main() {
     int lx = int(gl_LocalInvocationID.x);
@@ -40,50 +65,40 @@ void main() {
         for (int q = 0; q < 4; ++q)
             acc[r][q] = 0.0;
 
-    for (int k0 = 0; k0 < k; k0 += 16) {
-        {
-            int lr = tid >> 2;
-            int chunk = tid & 3;
-            int gr = tile_m + lr;
-            int c0 = k0 + chunk * 4;
-            vec4 va = vec4(0.0);
-            if (gr < m && c0 < k) {
-                va = A4[(abase_h + gr * lda + c0) >> 2];
-                if (c0 + 1 >= k) va.y = 0.0;
-                if (c0 + 2 >= k) va.z = 0.0;
-                if (c0 + 3 >= k) va.w = 0.0;
-            }
-            sA[lr][chunk * 4 + 0] = va.x;
-            sA[lr][chunk * 4 + 1] = va.y;
-            sA[lr][chunk * 4 + 2] = va.z;
-            sA[lr][chunk * 4 + 3] = va.w;
+    int lr = tid >> 2;
+    int chunk = tid & 3;
+    int lk = tid >> 4;
+    int bchunk = tid & 15;
+    vec4 va, vb;
+    load_nnv_tile(tile_m, tile_n, lr, chunk, lk, bchunk, 0, m, n, k, abase_h, lda, bbase_col,
+                  ldb, va, vb);
+    sA[0][lr][chunk * 4 + 0] = va.x;
+    sA[0][lr][chunk * 4 + 1] = va.y;
+    sA[0][lr][chunk * 4 + 2] = va.z;
+    sA[0][lr][chunk * 4 + 3] = va.w;
+    sB[0][lk][bchunk * 4 + 0] = vb.x;
+    sB[0][lk][bchunk * 4 + 1] = vb.y;
+    sB[0][lk][bchunk * 4 + 2] = vb.z;
+    sB[0][lk][bchunk * 4 + 3] = vb.w;
+    barrier();
 
-            int lk = tid >> 4;
-            int bchunk = tid & 15;
-            int gcol = tile_n + bchunk * 4;
-            int gk2 = k0 + lk;
-            vec4 vb = vec4(0.0);
-            if (gk2 < k && gcol < n) {
-                vb = B4[(gk2 * ldb + bbase_col + gcol) >> 2];
-                if (gcol + 1 >= n) vb.y = 0.0;
-                if (gcol + 2 >= n) vb.z = 0.0;
-                if (gcol + 3 >= n) vb.w = 0.0;
-            }
-            sB[lk][bchunk * 4 + 0] = vb.x;
-            sB[lk][bchunk * 4 + 1] = vb.y;
-            sB[lk][bchunk * 4 + 2] = vb.z;
-            sB[lk][bchunk * 4 + 3] = vb.w;
-        }
-        barrier();
+    int stage = 0;
+    for (int k0 = 0; k0 < k; k0 += 16) {
+        int nk = k0 + 16;
+        bool hasnext = nk < k;
+        vec4 nva, nvb;
+        if (hasnext)
+            load_nnv_tile(tile_m, tile_n, lr, chunk, lk, bchunk, nk, m, n, k, abase_h, lda,
+                          bbase_col, ldb, nva, nvb);
         for (int kk = 0; kk < 16; ++kk) {
-            float a0 = sA[local_r + 0][kk];
-            float a1 = sA[local_r + 1][kk];
-            float a2 = sA[local_r + 2][kk];
-            float a3 = sA[local_r + 3][kk];
-            float b0 = sB[kk][lx + 0];
-            float b1 = sB[kk][lx + 16];
-            float b2 = sB[kk][lx + 32];
-            float b3 = sB[kk][lx + 48];
+            float a0 = sA[stage][local_r + 0][kk];
+            float a1 = sA[stage][local_r + 1][kk];
+            float a2 = sA[stage][local_r + 2][kk];
+            float a3 = sA[stage][local_r + 3][kk];
+            float b0 = sB[stage][kk][lx + 0];
+            float b1 = sB[stage][kk][lx + 16];
+            float b2 = sB[stage][kk][lx + 32];
+            float b3 = sB[stage][kk][lx + 48];
             acc[0][0] = fma(a0, b0, acc[0][0]);
             acc[0][1] = fma(a0, b1, acc[0][1]);
             acc[0][2] = fma(a0, b2, acc[0][2]);
@@ -101,7 +116,19 @@ void main() {
             acc[3][2] = fma(a3, b2, acc[3][2]);
             acc[3][3] = fma(a3, b3, acc[3][3]);
         }
-        barrier();
+        if (hasnext) {
+            int ns = stage ^ 1;
+            sA[ns][lr][chunk * 4 + 0] = nva.x;
+            sA[ns][lr][chunk * 4 + 1] = nva.y;
+            sA[ns][lr][chunk * 4 + 2] = nva.z;
+            sA[ns][lr][chunk * 4 + 3] = nva.w;
+            sB[ns][lk][bchunk * 4 + 0] = nvb.x;
+            sB[ns][lk][bchunk * 4 + 1] = nvb.y;
+            sB[ns][lk][bchunk * 4 + 2] = nvb.z;
+            sB[ns][lk][bchunk * 4 + 3] = nvb.w;
+            barrier();
+            stage = ns;
+        }
     }
 
     if (qflag == 0) {

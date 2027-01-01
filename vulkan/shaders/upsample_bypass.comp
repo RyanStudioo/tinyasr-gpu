@@ -8,12 +8,11 @@ layout(set = 0, binding = 3) buffer BO { float out_[]; };
 
 void main() {
     int t = pc.v[0], d = pc.v[1], ds = pc.v[2];
-    int n = int(t) * int(d);
-    int i = int(gl_GlobalInvocationID.x);
-    if (i >= n) return;
-    int r = int(i / d);
-    int c = int(i - int(r) * d);
-    float o = orig[i];
-    float yn = y[int(r / ds) * d + c];
-    out_[i] = o + (yn - o) * combine[c];
+    int c = int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x);
+    int i = int(gl_WorkGroupID.y);
+    if (i >= t || c >= d) return;
+    int idx = i * int(d) + c;
+    float o = orig[idx];
+    float yn = y[(i / ds) * int(d) + c];
+    out_[idx] = o + (yn - o) * combine[c];
 }

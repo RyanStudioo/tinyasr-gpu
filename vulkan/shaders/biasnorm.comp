@@ -11,8 +11,7 @@ layout(set = 0, binding = 5) buffer BQ { uint qout[]; };
 layout(set = 0, binding = 6) buffer BS { float sout[]; };
 
 shared float sh[128];
-shared float shq[4][128];
-shared uint sq[8][16];
+shared float shq[8][16];
 
 void main() {
     int rows = pc.v[0], d = pc.v[1];
@@ -25,16 +24,12 @@ void main() {
     int base = int(r) * int(d);
     float sum = 0.0;
     if (d <= 512) {
-        float xv[4];
+        // Keep the original strided summation order for bit-stable means.
         for (int e = 0; e < 4; ++e) {
             int c = tid + e * 128;
             if (c < d) {
-                float xc = x[base + c];
-                xv[e] = xc;
-                float diff = xc - bias[c];
+                float diff = x[base + c] - bias[c];
                 sum += diff * diff;
-            } else {
-                xv[e] = 0.0;
             }
         }
         sh[tid] = sum;
@@ -45,13 +40,17 @@ void main() {
         }
         float ms = sh[0] * (1.0 / float(d));
         float s = scale / sqrt(ms);
+        // Each thread owns 4 consecutive columns so a quantized 4-code word
+        // can be packed directly without shared atomics.
+        int c0 = tid * 4;
+        float xv[4];
         for (int e = 0; e < 4; ++e) {
-            int c = tid + e * 128;
+            int c = c0 + e;
             if (c >= d) {
                 xv[e] = 0.0;
                 continue;
             }
-            float nv = xv[e] * s;
+            float nv = x[base + c] * s;
             float v;
             if (mode == 0) {
                 v = nv;
@@ -66,41 +65,34 @@ void main() {
         }
         if (qflag == 0) return;
 
-        sq[tid >> 4][tid & 15] = 0u;
-        for (int e = 0; e < 4; ++e) shq[e][tid] = abs(xv[e]);
+        int g = tid >> 4;
+        int w = tid & 15;
+        float lm = 0.0;
+        for (int e = 0; e < 4; ++e) {
+            float av = abs(xv[e]);
+            if (av > lm) lm = av;
+        }
+        shq[g][w] = lm;
         barrier();
-        for (int st = 32; st > 0; st >>= 1) {
-            if ((tid & 63) < st) {
-                for (int e = 0; e < 4; ++e) {
-                    float o = shq[e][tid + st];
-                    if (o > shq[e][tid]) shq[e][tid] = o;
-                }
+        for (int st = 8; st > 0; st >>= 1) {
+            if (w < st) {
+                float o = shq[g][w + st];
+                if (o > shq[g][w]) shq[g][w] = o;
             }
             barrier();
         }
-        for (int e = 0; e < 4; ++e) {
-            int c = tid + e * 128;
-            if (c >= d) continue;
-            float mx = shq[e][(tid >= 64) ? 64 : 0];
-            float inv = mx > 0.0 ? 127.0 / mx : 0.0;
-            uint code = uint(quant_round(xv[e] * inv) & 255);
-            int lc = c & 63;
-            int g = c >> 6;
-            atomicOr(sq[g][lc >> 2], code << uint(8 * (lc & 3)));
-        }
-        barrier();
         int ng = d >> 6;
-        int g = tid >> 4;
-        int w = tid & 15;
         if (g < ng) {
+            float mx = shq[g][0];
+            float inv = mx > 0.0 ? 127.0 / mx : 0.0;
+            uint b0 = uint(quant_round(xv[0] * inv) & 255);
+            uint b1 = uint(quant_round(xv[1] * inv) & 255);
+            uint b2 = uint(quant_round(xv[2] * inv) & 255);
+            uint b3 = uint(quant_round(xv[3] * inv) & 255);
             int colword = g * 16 + w;
-            qout[((colword >> 3) * rows + r) * 8 + (colword & 7)] = sq[g][w];
-            if (w == 0) {
-                int e = g >> 1;
-                int hh = g & 1;
-                float mx = shq[e][hh * 64];
-                sout[g * rows + r] = mx / 127.0;
-            }
+            qout[((colword >> 3) * rows + r) * 8 + (colword & 7)] =
+                b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            if (w == 0) sout[g * rows + r] = mx / 127.0;
         }
         return;
     }

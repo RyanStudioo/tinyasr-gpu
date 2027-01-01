@@ -118,7 +118,7 @@ void main() {
                 v = act_apply(act, acc[r][q]);
                 int oi = row * ldc + coff + col;
                 if (has_res != 0) v = residual[oi] + v;
-                C[h * c_batch_stride + oi] = v;
+                if (qflag == 1) C[h * c_batch_stride + oi] = v;
             }
             vv[r][q] = v;
         }

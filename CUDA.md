@@ -46,6 +46,15 @@ End-to-end performance work:
   CPU search/head work; next EOU probes and next-piece encodes are speculatively launched
   while the CPU evaluates the current head/search. Silence-skipping is canonicalized to the
   0.5 s push grid so output is independent of async read-ahead.
+- **Captured CUDA graph replay** (`cuda/tinyasr_gpu.cu`), mirroring the Vulkan backend's
+  command-graph cache: the first encode for a `(t, lang)` captures all kernel and H2D-copy
+  launches into a `cudaGraphExec_t`; repeats on the dedicated stream replay it while
+  refreshing only the pinned feature/positional-encoding staging bytes. `TINYASR_CUDA_GRAPH=0`
+  disables it. On the RTX 5060 Ti this removes ~3-5% of warm encode time at T=45/256 and
+  ~1-2% at T=2000/5000 (443 launches -> 1 graph launch).
+- **Long-context cached attention softmax** (`k_attn_pos_softmax_fast256`), ported from the
+  Vulkan 256-thread cached path for `2048 < tk <= 4096` and using warp-shuffle reductions:
+  register-caches each row's scores instead of re-reading/writing the score matrix.
 - **CPU decode/VAD/fbank optimizations** (`src/kernels.rs`, `src/model.rs`, `src/vad.rs`,
   `src/fbank.rs`, `src/pool.rs`, `src/par.rs`): AVX-512 `top_k` and 4-way unrolled
   `log_sum_exp`, SIMD beam-rnnt candidate selection + vectorized LSE, speculative batched
@@ -79,9 +88,10 @@ cargo test  --release --features cuda gpu_matches_cpu -- --nocapture
 TINYASR_TEST_MODEL=/path/to/model.tzf cargo test --release --features cuda gpu_matches_cpu -- --nocapture
 ```
 
-Useful env vars: `TINYASR_CUDA=0` force CPU; `TINYASR_PROFILE=1` coarse
-phase timers; `TINYASR_EOU_QUIET`/`TINYASR_BATCH_BYTES` tuning; `TINYASR_QF_F32=1` disable
-the int8 QuantF few-row fast path; `TINYASR_CUDA_DEBUG=1` CUDA init/encode errors.
+Useful env vars: `TINYASR_CUDA=0` force CPU; `TINYASR_CUDA_GRAPH=0` disable captured graph
+replay; `TINYASR_PROFILE=1` coarse phase timers; `TINYASR_EOU_QUIET`/`TINYASR_BATCH_BYTES`
+tuning; `TINYASR_QF_F32=1` disable the int8 QuantF few-row fast path; `TINYASR_CUDA_DEBUG=1`
+CUDA init/encode errors.
 
 ## Validation
 

@@ -138,11 +138,15 @@ fn main() {
 
 fn build_vulkan(out_dir: &Path) {
     use std::fmt::Write as _;
+    if env::var_os("CARGO_FEATURE_STD").is_none() {
+        return;
+    }
 
     println!("cargo:rerun-if-changed=vulkan/tinyasr_vulkan.cpp");
     println!("cargo:rerun-if-changed=vulkan/tinyasr_vulkan.h");
     println!("cargo:rerun-if-changed=vulkan/tinyasr_vk_min.h");
     println!("cargo:rerun-if-changed=vulkan/shaders");
+    println!("cargo:rerun-if-changed=vulkan/shaders/common.glsl");
     println!("cargo:rerun-if-env-changed=TINYASR_GLSLANG");
     println!("cargo:rerun-if-env-changed=TINYASR_VULKAN_CXX");
 
@@ -241,7 +245,7 @@ fn build_vulkan(out_dir: &Path) {
     let obj = out_dir.join("tinyasr_vulkan.o");
     let lib = out_dir.join("libtinyasr_vulkan.a");
     let status = Command::new(&cxx)
-        .arg("-O2")
+        .arg("-O3")
         .arg("-std=c++17")
         .arg("-fPIC")
         .arg("-I")

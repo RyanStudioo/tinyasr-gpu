@@ -11,9 +11,35 @@ layout(set = 0, binding = 5) buffer BQOut { uint qout[]; };
 layout(set = 0, binding = 6) buffer BSOut { float sout[]; };
 
 // 64x64 output tile, BK=16 stage, 16x16 threads each computing 4x4 outputs.
+// Double-buffered stages hide global-memory latency behind the previous
+// tile's FMA work and remove one barrier per k iteration (matching the
+// CUDA backend's software-pipelined GEMMs).
 shared float sA[64][17];
 shared float sB[64][17];
-shared uint sb[64][16];
+shared float shmax[64][16];
+
+void load_ntv_tile(int tile_m, int tile_n, int lr, int chunk, int k0, int m, int n, int k,
+                   int abase_h, int lda, int bbase_h, int ldb, out vec4 va, out vec4 vb) {
+    int ar = tile_m + lr;
+    int bc = tile_n + lr;
+    int c0 = k0 + chunk * 4;
+    va = vec4(0.0);
+    vb = vec4(0.0);
+    if (c0 < k) {
+        if (ar < m) {
+            va = A4[(abase_h + ar * lda + c0) >> 2];
+            if (c0 + 1 >= k) va.y = 0.0;
+            if (c0 + 2 >= k) va.z = 0.0;
+            if (c0 + 3 >= k) va.w = 0.0;
+        }
+        if (bc < n) {
+            vb = B4[(bbase_h + bc * ldb + c0) >> 2];
+            if (c0 + 1 >= k) vb.y = 0.0;
+            if (c0 + 2 >= k) vb.z = 0.0;
+            if (c0 + 3 >= k) vb.w = 0.0;
+        }
+    }
+}
 
 void main() {
     int lx = int(gl_LocalInvocationID.x);
@@ -33,51 +59,43 @@ void main() {
 
     int local_r = ly * 4;
     int rowbase = tile_m + local_r;
-    int colbase = tile_n + lx;
+    int colbase = tile_n + lx * 4;
     int abase_h = h * abatch_off + aoff;
     int bbase_h = h * bbatch_off + boff;
 
     float acc[4][4];
     for (int r = 0; r < 4; ++r) {
         for (int q = 0; q < 4; ++q) {
-            int col = colbase + q * 16;
+            int col = colbase + q;
             acc[r][q] = (has_bias != 0 && col < n) ? bias[col] : 0.0;
         }
     }
 
+    int lr = tid >> 2;
+    int chunk = tid & 3;
+    int prow = (lr & 3) * 16 + (lr >> 2);
+    vec4 va, vb;
+    load_ntv_tile(tile_m, tile_n, lr, chunk, 0, m, n, k, abase_h, lda, bbase_h, ldb, va, vb);
+    sA[lr][chunk * 4 + 0] = va.x;
+    sA[lr][chunk * 4 + 1] = va.y;
+    sA[lr][chunk * 4 + 2] = va.z;
+    sA[lr][chunk * 4 + 3] = va.w;
+    // Swizzle B rows so 4 consecutive output columns per thread
+    // (needed for direct packed quantization without atomics) still
+    // read sB[lx], sB[lx+16], ... without shared-memory bank conflicts.
+    sB[prow][chunk * 4 + 0] = vb.x;
+    sB[prow][chunk * 4 + 1] = vb.y;
+    sB[prow][chunk * 4 + 2] = vb.z;
+    sB[prow][chunk * 4 + 3] = vb.w;
+    barrier();
+
     for (int k0 = 0; k0 < k; k0 += 16) {
-        {
-            int lr = tid >> 2;
-            int chunk = tid & 3;
-            int ar = tile_m + lr;
-            int bc = tile_n + lr;
-            int c0 = k0 + chunk * 4;
-            vec4 va = vec4(0.0);
-            vec4 vb = vec4(0.0);
-            if (c0 < k) {
-                if (ar < m) {
-                    va = A4[(abase_h + ar * lda + c0) >> 2];
-                    if (c0 + 1 >= k) va.y = 0.0;
-                    if (c0 + 2 >= k) va.z = 0.0;
-                    if (c0 + 3 >= k) va.w = 0.0;
-                }
-                if (bc < n) {
-                    vb = B4[(bbase_h + bc * ldb + c0) >> 2];
-                    if (c0 + 1 >= k) vb.y = 0.0;
-                    if (c0 + 2 >= k) vb.z = 0.0;
-                    if (c0 + 3 >= k) vb.w = 0.0;
-                }
-            }
-            sA[lr][chunk * 4 + 0] = va.x;
-            sA[lr][chunk * 4 + 1] = va.y;
-            sA[lr][chunk * 4 + 2] = va.z;
-            sA[lr][chunk * 4 + 3] = va.w;
-            sB[lr][chunk * 4 + 0] = vb.x;
-            sB[lr][chunk * 4 + 1] = vb.y;
-            sB[lr][chunk * 4 + 2] = vb.z;
-            sB[lr][chunk * 4 + 3] = vb.w;
-        }
-        barrier();
+        int nk = k0 + 16;
+        bool hasnext = nk < k;
+        vec4 nva, nvb;
+        if (hasnext)
+            load_ntv_tile(tile_m, tile_n, lr, chunk, nk, m, n, k, abase_h, lda, bbase_h, ldb,
+                          nva, nvb);
         for (int kk = 0; kk < 16; ++kk) {
             float a0 = sA[local_r + 0][kk];
             float a1 = sA[local_r + 1][kk];
@@ -104,7 +122,18 @@ void main() {
             acc[3][2] = fma(a3, b2, acc[3][2]);
             acc[3][3] = fma(a3, b3, acc[3][3]);
         }
-        barrier();
+        if (hasnext) {
+            barrier();
+            sA[lr][chunk * 4 + 0] = nva.x;
+            sA[lr][chunk * 4 + 1] = nva.y;
+            sA[lr][chunk * 4 + 2] = nva.z;
+            sA[lr][chunk * 4 + 3] = nva.w;
+            sB[prow][chunk * 4 + 0] = nvb.x;
+            sB[prow][chunk * 4 + 1] = nvb.y;
+            sB[prow][chunk * 4 + 2] = nvb.z;
+            sB[prow][chunk * 4 + 3] = nvb.w;
+            barrier();
+        }
     }
 
     if (qflag == 0) {
@@ -112,7 +141,7 @@ void main() {
             int row = rowbase + r;
             if (row >= m) continue;
             for (int q = 0; q < 4; ++q) {
-                int col = colbase + q * 16;
+                int col = colbase + q;
                 if (col >= n) continue;
                 float v = act_apply(act, acc[r][q]);
                 int oi = row * ldc + coff + col;
@@ -127,13 +156,13 @@ void main() {
     for (int r = 0; r < 4; ++r) {
         int row = rowbase + r;
         for (int q = 0; q < 4; ++q) {
-            int col = colbase + q * 16;
+            int col = colbase + q;
             float v = 0.0;
             if (row < m && col < n) {
                 v = act_apply(act, acc[r][q]);
                 int oi = row * ldc + coff + col;
                 if (has_res != 0) v = residual[oi] + v;
-                C[h * c_batch_stride + oi] = v;
+                if (qflag == 1) C[h * c_batch_stride + oi] = v;
             }
             vv[r][q] = v;
         }
@@ -141,45 +170,31 @@ void main() {
     for (int r = 0; r < 4; ++r) {
         int row = rowbase + r;
         float lm = max(max(abs(vv[r][0]), abs(vv[r][1])), max(abs(vv[r][2]), abs(vv[r][3])));
-        sb[local_r + r][lx] = floatBitsToUint((row < m) ? lm : 0.0);
+        shmax[local_r + r][lx] = (row < m) ? lm : 0.0;
     }
     barrier();
     for (int st = 8; st > 0; st >>= 1) {
         if (lx < st) {
             for (int r = 0; r < 4; ++r) {
-                float cur = uintBitsToFloat(sb[local_r + r][lx]);
-                float o = uintBitsToFloat(sb[local_r + r][lx + st]);
-                if (o > cur) sb[local_r + r][lx] = floatBitsToUint(o);
+                float o = shmax[local_r + r][lx + st];
+                if (o > shmax[local_r + r][lx]) shmax[local_r + r][lx] = o;
             }
         }
         barrier();
     }
-    float mxs[4];
-    for (int r = 0; r < 4; ++r) mxs[r] = uintBitsToFloat(sb[local_r + r][0]);
-    barrier();
-    for (int i = tid; i < 64 * 16; i += 256) sb[i >> 4][i & 15] = 0u;
-    barrier();
     int c = int(gl_WorkGroupID.x);
+    int qword = c * 16 + lx;
     for (int r = 0; r < 4; ++r) {
         int row = rowbase + r;
         if (row >= m) continue;
-        float mx = mxs[r];
+        float mx = shmax[local_r + r][0];
         if (lx == 0) sout[c * m + row] = mx / 127.0;
         float inv = mx > 0.0 ? 127.0 / mx : 0.0;
-        for (int q = 0; q < 4; ++q) {
-            uint code = uint(quant_round(vv[r][q] * inv) & 255);
-            int word = (lx >> 2) + q * 4;
-            atomicOr(sb[local_r + r][word], code << uint(8 * (lx & 3)));
-        }
-    }
-    barrier();
-    for (int i = tid; i < 64 * 16; i += 256) {
-        int rr = i >> 4;
-        int w = i & 15;
-        int row = tile_m + rr;
-        if (row < m) {
-            int colword = c * 16 + w;
-            qout[((colword >> 3) * m + row) * 8 + (colword & 7)] = sb[rr][w];
-        }
+        uint b0 = uint(quant_round(vv[r][0] * inv) & 255);
+        uint b1 = uint(quant_round(vv[r][1] * inv) & 255);
+        uint b2 = uint(quant_round(vv[r][2] * inv) & 255);
+        uint b3 = uint(quant_round(vv[r][3] * inv) & 255);
+        uint w = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        qout[((qword >> 3) * m + row) * 8 + (qword & 7)] = w;
     }
 }

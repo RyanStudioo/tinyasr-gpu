@@ -172,7 +172,7 @@ void main() {
                     float o = orig[oi];
                     v = o + (v - o) * bypass[col];
                 }
-                out_[oi] = v;
+                if (qflag == 1) out_[oi] = v;
             }
             vv[r][q] = v;
         }

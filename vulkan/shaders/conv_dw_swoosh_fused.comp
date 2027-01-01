@@ -1,7 +1,9 @@
 layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
 
 // Fused gate + causal/chunk depthwise conv + swoosh for kernel <= 32.
-// Workgroup computes 64 channels x 8 output rows; 256 threads each compute 2 rows.
+// Workgroup computes 64 channels x 16 output rows; 256 threads each compute 4 rows.
+// A 16-row tile halves the repeated gate/sigmoid work across overlapping
+// convolution windows compared with an 8-row tile.
 // bindings: 0 z, 1 causal_w, 2 causal_b, 3 chunk_w, 4 chunk_b, 5 scale,
 //           6 out, 7 qout, 8 sout
 layout(set = 0, binding = 0) buffer BZ { float z[]; };
@@ -14,9 +16,8 @@ layout(set = 0, binding = 6) buffer BO { float out_[]; };
 layout(set = 0, binding = 7) buffer BQ { uint qout[]; };
 layout(set = 0, binding = 8) buffer BS { float sout[]; };
 
-shared float spad[40][64];
-shared float shmax[8][64];
-shared uint scode[8][64];
+// 16 output rows need at most 16 + 31 = 47 gated input rows.
+shared float spad[48][64];
 
 void main() {
     int t = pc.v[0], d = pc.v[1], kernel = pc.v[2], lp = pc.v[3];
@@ -25,10 +26,10 @@ void main() {
     int ly = int(gl_LocalInvocationID.y);
     int tid = ly * 64 + lx;
     int grp = int(gl_WorkGroupID.x);
-    int tile_r = int(gl_WorkGroupID.y) * 8;
+    int tile_r = int(gl_WorkGroupID.y) * 16;
     int c = grp * 64 + lx;
 
-    int nrows = kernel + 7;
+    int nrows = kernel + 15;
     int nload = nrows * 64;
     for (int idx = tid; idx < nload; idx += 256) {
         int lr = idx >> 6;
@@ -44,93 +45,110 @@ void main() {
     }
     barrier();
 
-    float vals[2];
-    vals[0] = 0.0;
-    vals[1] = 0.0;
-    int rbase = tile_r + ly * 2;
+    float vals[4];
+    for (int r = 0; r < 4; ++r) vals[r] = 0.0;
+    int roff = ly * 4;
+    int rbase = tile_r + roff;
     if (c < d) {
-        float a0 = causal_b[c], a1 = causal_b[c];
-        float b0 = chunk_b[c], b1 = chunk_b[c];
-        int r0 = rbase + 0;
-        int r1 = rbase + 1;
-        int roff0 = ly * 2;
-        int roff1 = roff0 + 1;
+        float a[4], b[4];
+        for (int r = 0; r < 4; ++r) {
+            a[r] = causal_b[c];
+            b[r] = chunk_b[c];
+        }
         int halfk = lp + 1;
         for (int u = 0; u < halfk; ++u) {
             float w = causal_w[u * d + c];
-            a0 += w * spad[roff0 + u][lx];
-            a1 += w * spad[roff1 + u][lx];
+            a[0] += w * spad[roff + 0 + u][lx];
+            a[1] += w * spad[roff + 1 + u][lx];
+            a[2] += w * spad[roff + 2 + u][lx];
+            a[3] += w * spad[roff + 3 + u][lx];
         }
-        int u0_0 = lp > r0 ? lp - r0 : 0;
-        int u1_0 = kernel < (t + lp - r0) ? kernel : (t + lp - r0);
-        int u0_1 = lp > r1 ? lp - r1 : 0;
-        int u1_1 = kernel < (t + lp - r1) ? kernel : (t + lp - r1);
+        int u0[4], u1[4];
+        for (int r = 0; r < 4; ++r) {
+            int rr = rbase + r;
+            u0[r] = lp > rr ? lp - rr : 0;
+            u1[r] = kernel < (t + lp - rr) ? kernel : (t + lp - rr);
+        }
         for (int u = 0; u < kernel; ++u) {
             float w = chunk_w[u * d + c];
-            if (u >= u0_0 && u < u1_0) b0 += w * spad[roff0 + u][lx];
-            if (u >= u0_1 && u < u1_1) b1 += w * spad[roff1 + u][lx];
+            if (u >= u0[0] && u < u1[0]) b[0] += w * spad[roff + 0 + u][lx];
+            if (u >= u0[1] && u < u1[1]) b[1] += w * spad[roff + 1 + u][lx];
+            if (u >= u0[2] && u < u1[2]) b[2] += w * spad[roff + 2 + u][lx];
+            if (u >= u0[3] && u < u1[3]) b[3] += w * spad[roff + 3 + u][lx];
         }
-        int l0 = (r0 >= t) ? -1 : ((t < kernel) ? r0 : (r0 < kernel ? r0 : -1));
-        int rr0 = (r0 >= t) ? -1
-                            : ((t < kernel) ? (kernel - t + r0)
-                                            : (r0 >= t - kernel ? r0 - (t - kernel) : -1));
-        float f0 = 1.0;
-        if (l0 >= 0) f0 += scale[l0 * d + c];
-        if (rr0 >= 0) f0 += scale[(kernel + rr0) * d + c];
-        int l1 = (r1 >= t) ? -1 : ((t < kernel) ? r1 : (r1 < kernel ? r1 : -1));
-        int rr1 = (r1 >= t) ? -1
-                            : ((t < kernel) ? (kernel - t + r1)
-                                            : (r1 >= t - kernel ? r1 - (t - kernel) : -1));
-        float f1 = 1.0;
-        if (l1 >= 0) f1 += scale[l1 * d + c];
-        if (rr1 >= 0) f1 += scale[(kernel + rr1) * d + c];
-        vals[0] = d_swoosh_r(a0 + b0 * f0);
-        vals[1] = d_swoosh_r(a1 + b1 * f1);
+        for (int r = 0; r < 4; ++r) {
+            int rr = rbase + r;
+            int l = -1, rpos = -1;
+            if (rr < t) {
+                if (t < kernel) {
+                    l = rr;
+                    rpos = kernel - t + rr;
+                } else {
+                    if (rr < kernel) l = rr;
+                    if (rr >= t - kernel) rpos = rr - (t - kernel);
+                }
+            }
+            float f = 1.0;
+            if (l >= 0) f += scale[l * d + c];
+            if (rpos >= 0) f += scale[(kernel + rpos) * d + c];
+            vals[r] = d_swoosh_r(a[r] + b[r] * f);
+        }
         if (qflag == 0) {
-            if (r0 < t) out_[r0 * d + c] = vals[0];
-            if (r1 < t) out_[r1 * d + c] = vals[1];
+            for (int r = 0; r < 4; ++r) {
+                int rr = rbase + r;
+                if (rr < t) out_[rr * d + c] = vals[r];
+            }
         }
     }
     if (qflag == 0) return;
 
-    int roff = ly * 2;
-    int r0 = rbase, r1 = rbase + 1;
-    shmax[roff][lx] = (r0 < t && c < d) ? abs(vals[0]) : 0.0;
-    shmax[roff + 1][lx] = (r1 < t && c < d) ? abs(vals[1]) : 0.0;
+    /* Reuse spad as scratch: rows 0..15 hold per-row max values and rows
+     * 16..31 hold the quantized codes (as float bit patterns). */
+    barrier();
+    for (int r = 0; r < 4; ++r) {
+        int rr = rbase + r;
+        spad[roff + r][lx] = (rr < t && c < d) ? abs(vals[r]) : 0.0;
+    }
     barrier();
     for (int st = 32; st > 0; st >>= 1) {
         if (lx < st) {
-            for (int q = 0; q < 2; ++q) {
-                float o = shmax[roff + q][lx + st];
-                if (o > shmax[roff + q][lx]) shmax[roff + q][lx] = o;
+            for (int r = 0; r < 4; ++r) {
+                float o = spad[roff + r][lx + st];
+                if (o > spad[roff + r][lx]) spad[roff + r][lx] = o;
             }
         }
         barrier();
     }
-    float mx0 = shmax[roff][0];
-    float mx1 = shmax[roff + 1][0];
+    float mx[4];
+    for (int r = 0; r < 4; ++r) mx[r] = spad[roff + r][0];
     if (c < d) {
-        float inv0 = mx0 > 0.0 ? 127.0 / mx0 : 0.0;
-        float inv1 = mx1 > 0.0 ? 127.0 / mx1 : 0.0;
-        scode[roff][lx] = uint(quant_round(vals[0] * inv0) & 255);
-        scode[roff + 1][lx] = uint(quant_round(vals[1] * inv1) & 255);
+        for (int r = 0; r < 4; ++r) {
+            float inv = mx[r] > 0.0 ? 127.0 / mx[r] : 0.0;
+            uint code = uint(quant_round(vals[r] * inv) & 255);
+            spad[16 + roff + r][lx] = uintBitsToFloat(code);
+        }
     } else {
-        scode[roff][lx] = 0u;
-        scode[roff + 1][lx] = 0u;
+        for (int r = 0; r < 4; ++r) spad[16 + roff + r][lx] = 0.0;
+    }
+    if (lx == 0) {
+        for (int r = 0; r < 4; ++r) {
+            int rr = rbase + r;
+            if (rr < t) sout[grp * t + rr] = mx[r] / 127.0;
+        }
     }
     barrier();
-    if (lx == 0) {
-        if (r0 < t) sout[grp * t + r0] = mx0 / 127.0;
-        if (r1 < t) sout[grp * t + r1] = mx1 / 127.0;
-    }
-    if (tid < 128) {
+    {
         int rr = tid >> 4;
         int w = tid & 15;
         int row = tile_r + rr;
         if (row < t) {
             int cb = w * 4;
-            uint p = scode[rr][cb + 0] | (scode[rr][cb + 1] << 8) |
-                     (scode[rr][cb + 2] << 16) | (scode[rr][cb + 3] << 24);
+            uint p0 = floatBitsToUint(spad[16 + rr][cb + 0]);
+            uint p1 = floatBitsToUint(spad[16 + rr][cb + 1]);
+            uint p2 = floatBitsToUint(spad[16 + rr][cb + 2]);
+            uint p3 = floatBitsToUint(spad[16 + rr][cb + 3]);
+            uint p = (p0 & 255u) | ((p1 & 255u) << 8) |
+                     ((p2 & 255u) << 16) | ((p3 & 255u) << 24);
             int colword = grp * 16 + w;
             qout[((colword >> 3) * t + row) * 8 + (colword & 7)] = p;
         }

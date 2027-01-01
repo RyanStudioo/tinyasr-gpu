@@ -6,11 +6,9 @@ layout(set = 0, binding = 1) buffer BX { float xs[]; };
 
 void main() {
     int t = pc.v[0], hid = pc.v[1];
-    int n = int(t) * int(hid);
-    int idx = int(gl_GlobalInvocationID.x);
-    if (idx >= n) return;
-    int i = idx / hid;
-    int c = int(idx - i * hid);
+    int c = int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x);
+    int i = int(gl_WorkGroupID.y);
+    if (i >= t || c >= hid) return;
     int base = i * int(3 * hid);
-    xs[idx] = z[base + hid + c] * d_tanh(z[base + c]);
+    xs[i * int(hid) + c] = z[base + hid + c] * d_tanh(z[base + c]);
 }

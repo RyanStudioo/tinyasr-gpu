@@ -3266,4 +3266,76 @@ mod cuda_profile_tests {
         }
         eprintln!("gpu encode t={t} te={te_last} len={len} best={best:.3}ms avg={:.3}ms n={reps}", total / reps as f64);
     }
+
+    #[test]
+    #[ignore]
+    fn gpu_repeated_matches_cpu() {
+        let path = std::env::var("TINYASR_TEST_MODEL")
+            .unwrap_or_else(|_| "/tmp/opencode/model_en_es_it_pt.tzf".to_string());
+        let Ok(b) = std::fs::read(&path) else {
+            eprintln!("skipping gpu repeat test: model file not found at {path}");
+            return;
+        };
+        let m = Model::from_bytes(&b).unwrap();
+        let cases: &[(usize, usize, u64)] = &[(256, 0, 7), (45, 0, 9), (256, 0, 11), (45, 1, 13), (300, 0, 15)];
+        for &(t, lang, seed0) in cases {
+            if lang >= m.lang_vec.len() {
+                continue;
+            }
+            let mut seed = seed0;
+            let mut feats = vec![0f32; t * 80];
+            for v in feats.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *v = ((seed >> 33) as f32) / ((1u64 << 30) as f32) - 1.0;
+            }
+            let (cpu, tc) = m.encode_full_cpu(&feats, t, lang);
+            for rep in 0..2 {
+                let (gpu, te) = m.gpu.as_ref().unwrap().encode(&m, &feats, t, lang).unwrap();
+                assert_eq!(tc, te);
+                assert_eq!(cpu.len(), gpu.len());
+                let maxdiff = cpu.iter().zip(&gpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(maxdiff < 1e-2, "repeat t={t} lang={lang} rep={rep} maxdiff={maxdiff}");
+            }
+        }
+    }
+
+    /// Replay-cache consistency (Vulkan command graph / CUDA graph): repeated
+    /// encodes of the same shape must be deterministic, must refresh upload
+    /// staging when features change, and must invalidate on shape/language change.
+    #[test]
+    #[ignore]
+    fn gpu_repeat_cache_consistent() {
+        let path = std::env::var("TINYASR_TEST_MODEL")
+            .unwrap_or_else(|_| "/tmp/opencode/model_en_es_it_pt.tzf".to_string());
+        let Ok(b) = std::fs::read(&path) else {
+            eprintln!("skipping gpu repeat test: model file not found at {path}");
+            return;
+        };
+        let m = Model::from_bytes(&b).unwrap();
+        let g = m.gpu.as_ref().unwrap();
+        let make = |t: usize, seed0: u64, scale: f32| {
+            let mut seed = seed0;
+            let mut feats = vec![0f32; t * 80];
+            for v in feats.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *v = (((seed >> 33) as f32) / ((1u64 << 30) as f32) - 1.0) * scale;
+            }
+            feats
+        };
+        let cases: &[(usize, usize, u64)] = &[(45, 0, 3), (256, 0, 5), (512, 1, 7), (45, 1, 9)];
+        for &(t, lang, seed0) in cases {
+            if lang >= m.lang_vec.len() {
+                continue;
+            }
+            let a = make(t, seed0, 1.0);
+            let b = make(t, seed0 + 100, 0.5);
+            let (out_a0, _) = g.encode(&m, &a, t, lang).unwrap();
+            let (out_a1, _) = g.encode(&m, &a, t, lang).unwrap();
+            assert_eq!(out_a0, out_a1, "cache replay differs t={t} lang={lang}");
+            let (out_b, _) = g.encode(&m, &b, t, lang).unwrap();
+            assert_ne!(out_a0, out_b, "cache did not refresh features t={t} lang={lang}");
+            let (out_a2, _) = g.encode(&m, &a, t, lang).unwrap();
+            assert_eq!(out_a0, out_a2, "cache refresh not repeatable t={t} lang={lang}");
+        }
+    }
 }

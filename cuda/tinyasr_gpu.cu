@@ -1901,6 +1901,73 @@ __global__ void __launch_bounds__(128) k_attn_pos_softmax_fast(
         if (j < tk) row[j] = __fmul_rn(v[e], inv);
     }
 }
+/* Long-context cached variant (2048 < tk <= 4096) ported from the Vulkan
+ * 256-thread attn_pos_softmax256 shader, using CUDA warp-shuffle reductions. */
+template <int MAXE>
+__global__ void __launch_bounds__(256) k_attn_pos_softmax_fast256(
+    float* __restrict__ wts, const float* __restrict__ y, int wstride, int qdim, int heads,
+    int pd, int t, int tk, int wsstride, const float* __restrict__ p, int np) {
+    __shared__ float shm[8];
+    __shared__ float shs[8];
+    int rowid = blockIdx.x;
+    int h = rowid / t;
+    int i = rowid - h * t;
+    int tid = threadIdx.x;
+    float* row = wts + (long long)rowid * wsstride;
+    const float* yrow = y + (long long)i * wstride;
+    const float* pq = yrow + 2 * qdim + h * pd;
+    float v[MAXE];
+    float mx = -3.402823466e+38f;
+#pragma unroll
+    for (int e = 0; e < MAXE; ++e) {
+        int j = tid + e * 256;
+        if (j < tk) {
+            float x = row[j];
+            int n = t - 1 - i + j;
+            const float* pn = p + (long long)n * (heads * pd) + h * pd;
+            for (int c = 0; c < pd; ++c) x = __fadd_rn(x, __fmul_rn(pq[c], pn[c]));
+            v[e] = x;
+            if (x > mx) mx = x;
+        }
+    }
+    float wm = mx;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_xor_sync(0xffffffffu, wm, off);
+        if (o > wm) wm = o;
+    }
+    if ((tid & 31) == 0) shm[tid >> 5] = wm;
+    __syncthreads();
+    float maxv = shm[0];
+#pragma unroll
+    for (int k = 1; k < 8; ++k)
+        if (shm[k] > maxv) maxv = shm[k];
+    float sum = 0.0f;
+#pragma unroll
+    for (int e = 0; e < MAXE; ++e) {
+        int j = tid + e * 256;
+        if (j < tk) {
+            float ev = d_fexp(__fsub_rn(v[e], maxv));
+            v[e] = ev;
+            sum = __fadd_rn(sum, ev);
+        }
+    }
+    float ws = sum;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        ws = __fadd_rn(ws, __shfl_down_sync(0xffffffffu, ws, off));
+    if ((tid & 31) == 0) shs[tid >> 5] = ws;
+    __syncthreads();
+    float tot = shs[0];
+#pragma unroll
+    for (int k = 1; k < 8; ++k) tot = __fadd_rn(tot, shs[k]);
+    float inv = __fdiv_rn(1.0f, tot);
+#pragma unroll
+    for (int e = 0; e < MAXE; ++e) {
+        int j = tid + e * 256;
+        if (j < tk) row[j] = __fmul_rn(v[e], inv);
+    }
+}
 __global__ void k_nonlin_gate(const float* z, int t, int hid, float* xs) {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long n = (long long)t * hid;
@@ -2000,7 +2067,26 @@ struct Encoder {
     float* async_out = nullptr;
     int async_out_t = 0, async_out_d = 0;
     bool async_pending = false;
+    /* Repeated (t, lang) encodes replay a captured CUDA graph, mirroring the
+       Vulkan backend's recorded command-graph cache. */
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    int graph_t = -1, graph_lang = -1;
+    bool graph_ready = false;
+    float* graph_out = nullptr;
+    int graph_out_t = 0, graph_out_d = 0;
 };
+
+static cudaStream_t g_stream = nullptr;
+
+static bool graph_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("TINYASR_CUDA_GRAPH");
+        v = !(e && e[0] == '0');
+    }
+    return v != 0;
+}
 
 static float* ensure_pin(Encoder* e, size_t floats) {
     if (floats > e->pin_cap) {
@@ -2116,18 +2202,18 @@ static void launch_gemm_f32_nt(const float* A, int lda, int aoff, const float* B
         bool use32 = n <= 32 || ((long long)nb64 * mb * (batch_on ? batch : 1) < 36);
         if (use32) {
             dim3 g((n + 31) / 32, mb, batch);
-            k_gemm_f32_nt32<ACT, RES><<<g, dim3(8, 16)>>>(
+            k_gemm_f32_nt32<ACT, RES><<<g, dim3(8, 16), 0, g_stream>>>(
                 A, lda, aoff, B, ldb, boff, bias, C, ldc, coff, m, n, k, residual, abatch_off,
                 bbatch_off, c_batch_stride);
         } else {
             dim3 g(nb64, mb, batch);
-            k_gemm_f32_nt<ACT, RES><<<g, dim3(16, 16)>>>(
+            k_gemm_f32_nt<ACT, RES><<<g, dim3(16, 16), 0, g_stream>>>(
                 A, lda, aoff, B, ldb, boff, bias, C, ldc, coff, m, n, k, residual, abatch_off,
                 bbatch_off, c_batch_stride);
         }
     } else {
         dim3 g(nb64, mb, batch);
-        k_gemm_f32_nt_legacy<ACT, RES><<<g, dim3(16, 16)>>>(
+        k_gemm_f32_nt_legacy<ACT, RES><<<g, dim3(16, 16), 0, g_stream>>>(
             A, lda, aoff, B, ldb, boff, bias, C, ldc, coff, m, n, k, residual, abatch_off,
             bbatch_off, c_batch_stride);
     }
@@ -2157,32 +2243,32 @@ static void run_gemm_f32_nn(const float* A, int lda, const float* B, int ldb, in
         if (use32) {
             dim3 g((n + 31) / 32, mb, batch);
             if (mul)
-                k_gemm_f32_nn32<true><<<g, dim3(8, 16)>>>(
+                k_gemm_f32_nn32<true><<<g, dim3(8, 16), 0, g_stream>>>(
                     A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off, bbatch_off,
                     cbatch_off, mul, mul_stride, mul_off);
             else
-                k_gemm_f32_nn32<false><<<g, dim3(8, 16)>>>(
+                k_gemm_f32_nn32<false><<<g, dim3(8, 16), 0, g_stream>>>(
                     A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off, bbatch_off,
                     cbatch_off, mul, mul_stride, mul_off);
         } else {
             dim3 g(nb64, mb, batch);
             if (mul)
-                k_gemm_f32_nn<true><<<g, dim3(16, 16)>>>(
+                k_gemm_f32_nn<true><<<g, dim3(16, 16), 0, g_stream>>>(
                     A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off, bbatch_off,
                     cbatch_off, mul, mul_stride, mul_off);
             else
-                k_gemm_f32_nn<false><<<g, dim3(16, 16)>>>(
+                k_gemm_f32_nn<false><<<g, dim3(16, 16), 0, g_stream>>>(
                     A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off, bbatch_off,
                     cbatch_off, mul, mul_stride, mul_off);
         }
     } else if (mul) {
         dim3 g(nb64, mb, batch);
-        k_gemm_f32_nn_legacy<true><<<g, dim3(16, 16)>>>(
+        k_gemm_f32_nn_legacy<true><<<g, dim3(16, 16), 0, g_stream>>>(
             A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off, bbatch_off, cbatch_off,
             mul, mul_stride, mul_off);
     } else {
         dim3 g(nb64, mb, batch);
-        k_gemm_f32_nn_legacy<false><<<g, dim3(16, 16)>>>(
+        k_gemm_f32_nn_legacy<false><<<g, dim3(16, 16), 0, g_stream>>>(
             A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off, bbatch_off, cbatch_off,
             mul, mul_stride, mul_off);
     }
@@ -2195,10 +2281,10 @@ static void run_gemm_f32_nn16(const float* A, int lda, const float* B, int ldb, 
     dim3 grid(1, (m + 63) / 64, batch);
     bool aligned = ((lda | ldb | boff | abatch_off | bbatch_off) & 3) == 0;
     if (aligned)
-        k_gemm_f32_nn16<<<grid, 128>>>(A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off,
+        k_gemm_f32_nn16<<<grid, 128, 0, g_stream>>>(A, lda, B, ldb, boff, C, ldc, coff, m, n, k, abatch_off,
                                        bbatch_off, cbatch_off, nullptr, 0, 0);
     else
-        k_gemm_f32_nn16_legacy<<<grid, 128>>>(A, lda, B, ldb, boff, C, ldc, coff, m, n, k,
+        k_gemm_f32_nn16_legacy<<<grid, 128, 0, g_stream>>>(A, lda, B, ldb, boff, C, ldc, coff, m, n, k,
                                               abatch_off, bbatch_off, cbatch_off, nullptr, 0, 0);
     CK(cudaGetLastError());
 }
@@ -2219,7 +2305,7 @@ static void launch_quant_gemm(dim3 grid, const int8_t* aq, const float* as, cons
             configured = smem;
         }
     }
-    k_quant_gemm<BN, TILE_N, MT, STAGES, MINB, ACT, RES, BYPASS><<<grid, NTHREADS, smem>>>(
+    k_quant_gemm<BN, TILE_N, MT, STAGES, MINB, ACT, RES, BYPASS><<<grid, NTHREADS, smem, g_stream>>>(
         aq, as, L.wq, L.ws, L.bias, m, L.n, L.k, L.group, residual, orig, bypass, out);
     CK(cudaGetLastError());
 }
@@ -2305,12 +2391,12 @@ static float* linear_apply_ex(Encoder* e, Arena& A, const DLinear& L, const floa
         throw CudaError{"quant scratch buffer too small"};
     int blocks = (m * ng + 3) / 4;
     switch (L.group) {
-        case 32: k_quant_act_fixed<1><<<blocks, 128>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
-        case 64: k_quant_act_fixed<2><<<blocks, 128>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
-        case 128: k_quant_act_fixed<4><<<blocks, 128>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
-        case 288: k_quant_act_fixed<9><<<blocks, 128>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
-        case 384: k_quant_act_fixed<12><<<blocks, 128>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
-        default: k_quant_act<<<blocks, 128>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
+        case 32: k_quant_act_fixed<1><<<blocks, 128, 0, g_stream>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
+        case 64: k_quant_act_fixed<2><<<blocks, 128, 0, g_stream>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
+        case 128: k_quant_act_fixed<4><<<blocks, 128, 0, g_stream>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
+        case 288: k_quant_act_fixed<9><<<blocks, 128, 0, g_stream>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
+        case 384: k_quant_act_fixed<12><<<blocks, 128, 0, g_stream>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
+        default: k_quant_act<<<blocks, 128, 0, g_stream>>>(x, m, L.k, L.group, ng, e->scratch_q, e->scratch_s); break;
     }
     CK(cudaGetLastError());
     return quant_gemm_apply(e, A, L, m, e->scratch_q, e->scratch_s, residual, act, out, orig,
@@ -2354,24 +2440,35 @@ static void run_layer(Encoder* e, Arena& A, const DLayer& L, float* xin, int t, 
         int maxe = (tk + 127) / 128;
         if (maxe <= 16) {
             if (maxe <= 1)
-                k_attn_pos_softmax_fast<1><<<nrow, 128>>>(wts, y, wstride, qdim, heads, pd, t, tk,
+                k_attn_pos_softmax_fast<1><<<nrow, 128, 0, g_stream>>>(wts, y, wstride, qdim, heads, pd, t, tk,
                                                           wpad, p, np);
             else if (maxe <= 2)
-                k_attn_pos_softmax_fast<2><<<nrow, 128>>>(wts, y, wstride, qdim, heads, pd, t, tk,
+                k_attn_pos_softmax_fast<2><<<nrow, 128, 0, g_stream>>>(wts, y, wstride, qdim, heads, pd, t, tk,
                                                           wpad, p, np);
             else if (maxe <= 4)
-                k_attn_pos_softmax_fast<4><<<nrow, 128>>>(wts, y, wstride, qdim, heads, pd, t, tk,
+                k_attn_pos_softmax_fast<4><<<nrow, 128, 0, g_stream>>>(wts, y, wstride, qdim, heads, pd, t, tk,
                                                           wpad, p, np);
             else if (maxe <= 8)
-                k_attn_pos_softmax_fast<8><<<nrow, 128>>>(wts, y, wstride, qdim, heads, pd, t, tk,
+                k_attn_pos_softmax_fast<8><<<nrow, 128, 0, g_stream>>>(wts, y, wstride, qdim, heads, pd, t, tk,
                                                           wpad, p, np);
             else
-                k_attn_pos_softmax_fast<16><<<nrow, 128>>>(wts, y, wstride, qdim, heads, pd, t, tk,
+                k_attn_pos_softmax_fast<16><<<nrow, 128, 0, g_stream>>>(wts, y, wstride, qdim, heads, pd, t, tk,
                                                            wpad, p, np);
+        } else if (tk <= 4096) {
+            int maxe256 = (tk + 255) / 256;
+            if (maxe256 <= 10)
+                k_attn_pos_softmax_fast256<10><<<nrow, 256, 0, g_stream>>>(
+                    wts, y, wstride, qdim, heads, pd, t, tk, wpad, p, np);
+            else if (maxe256 <= 12)
+                k_attn_pos_softmax_fast256<12><<<nrow, 256, 0, g_stream>>>(
+                    wts, y, wstride, qdim, heads, pd, t, tk, wpad, p, np);
+            else
+                k_attn_pos_softmax_fast256<16><<<nrow, 256, 0, g_stream>>>(
+                    wts, y, wstride, qdim, heads, pd, t, tk, wpad, p, np);
         } else {
             dim3 grid(nrow);
             int bdim = 128;
-            k_attn_pos_softmax<<<grid, bdim, bdim * sizeof(float)>>>(
+            k_attn_pos_softmax<<<grid, bdim, bdim * sizeof(float), g_stream>>>(
                 wts, y, wstride, qdim, heads, pd, t, tk, wpad, p, np);
         }
         CK(cudaGetLastError());
@@ -2391,7 +2488,7 @@ static void run_layer(Encoder* e, Arena& A, const DLayer& L, float* xin, int t, 
         int hid = L.nonlin.hid;
         float* z = linear_apply(e, A, L.nonlin.inp, x, t);
         float* xs = (float*)arena_alloc(A, (size_t)tk * hid * sizeof(float));
-        k_nonlin_gate<<<((t * hid + 255) / 256), 256>>>(z, t, hid, xs);
+        k_nonlin_gate<<<((t * hid + 255) / 256), 256, 0, g_stream>>>(z, t, hid, xs);
         CK(cudaGetLastError());
         float* o = (float*)arena_alloc(A, (size_t)t * hid * sizeof(float));
         run_gemm_f32_nn(wts, wpad, xs, hid, 0, o, hid, 0, t, hid, tk, 1, 0, 0, 0, z, 3 * hid,
@@ -2424,19 +2521,19 @@ static void run_layer(Encoder* e, Arena& A, const DLayer& L, float* xin, int t, 
         int lp = k / 2;
         float* z = linear_apply(e, A, cv.inp, x, t);
         float* pad = (float*)arena_alloc(A, (size_t)(t + 2 * lp) * d * sizeof(float));
-        k_gate_pad<<<(((long long)(t + 2 * lp) * d + 255) / 256), 256>>>(z, t, d, lp, pad);
+        k_gate_pad<<<(((long long)(t + 2 * lp) * d + 255) / 256), 256, 0, g_stream>>>(z, t, d, lp, pad);
         CK(cudaGetLastError());
         float* yo = (float*)arena_alloc(A, (size_t)t * d * sizeof(float));
         if (k == 31 && (d & 3) == 0) {
             long long thr = (long long)t * (d >> 2);
-            k_conv_dw_swoosh_fast<15><<<((thr + 255) / 256), 256>>>(
+            k_conv_dw_swoosh_fast<15><<<((thr + 255) / 256), 256, 0, g_stream>>>(
                 pad, t, d, cv.causal_w, cv.causal_b, cv.chunk_w, cv.chunk_b, cv.scale, yo);
         } else if (k == 15 && (d & 1) == 0) {
             long long thr = (long long)t * (d >> 1);
-            k_conv_dw_swoosh_fast2<7><<<((thr + 255) / 256), 256>>>(
+            k_conv_dw_swoosh_fast2<7><<<((thr + 255) / 256), 256, 0, g_stream>>>(
                 pad, t, d, cv.causal_w, cv.causal_b, cv.chunk_w, cv.chunk_b, cv.scale, yo);
         } else {
-            k_conv_dw_swoosh<<<((t * d + 255) / 256), 256>>>(pad, t, d, k, lp, cv.causal_w,
+            k_conv_dw_swoosh<<<((t * d + 255) / 256), 256, 0, g_stream>>>(pad, t, d, k, lp, cv.causal_w,
                                                              cv.causal_b, cv.chunk_w, cv.chunk_b,
                                                              cv.scale, yo);
         }
@@ -2454,7 +2551,7 @@ static void run_layer(Encoder* e, Arena& A, const DLayer& L, float* xin, int t, 
             x = linear_apply_ex(e, A, L.ff2.out, h, t, nullptr, x, 0, xin, L.bypass_mid);
         } else {
             x = linear_apply_ex(e, A, L.ff2.out, h, t, nullptr, x, 0);
-            k_bypass_inplace<<<((t * dim + 255) / 256), 256>>>(x, xin, L.bypass_mid, t, dim);
+            k_bypass_inplace<<<((t * dim + 255) / 256), 256, 0, g_stream>>>(x, xin, L.bypass_mid, t, dim);
             CK(cudaGetLastError());
         }
     }
@@ -2484,7 +2581,7 @@ static void run_layer(Encoder* e, Arena& A, const DLayer& L, float* xin, int t, 
     if (pf) { CK(cudaDeviceSynchronize()); double tn = cnow_ms(); g_prof_t[5] += tn - pt0; pt0 = tn; }
 
     /* fused BiasNorm + final bypass, written straight back to the layer buffer */
-    k_biasnorm_bypass<<<t, 128, 128 * sizeof(float)>>>(x, L.norm_bias, t, dim, L.norm_scale, orig,
+    k_biasnorm_bypass<<<t, 128, 128 * sizeof(float), g_stream>>>(x, L.norm_bias, t, dim, L.norm_scale, orig,
                                                        L.bypass, xin);
     CK(cudaGetLastError());
     if (pf) { CK(cudaDeviceSynchronize()); double tn = cnow_ms(); g_prof_t[6] += tn - pt0; }
@@ -2503,14 +2600,14 @@ static bool conv3(Encoder* e, Arena& A, const float* x, int t, int f, int cin, c
     long long total = (long long)full_rows * fo * lin.n;
     float* padded = (float*)arena_alloc(A, (size_t)total * sizeof(float));
     if (pad > 0) {
-        CK(cudaMemsetAsync(padded, 0, (size_t)pad * fo * lin.n * sizeof(float)));
+        CK(cudaMemsetAsync(padded, 0, (size_t)pad * fo * lin.n * sizeof(float), g_stream));
         CK(cudaMemsetAsync(padded + (size_t)(pad + to) * fo * lin.n, 0,
-                           (size_t)pad * fo * lin.n * sizeof(float)));
+                           (size_t)pad * fo * lin.n * sizeof(float), g_stream));
     }
     if (lin.kind == 1 && cin == 32 && lin.k == 288 && lin.group == 288) {
         if ((size_t)rows * 288 > e->scratch_cap_q || (size_t)rows > e->scratch_cap_s)
             throw CudaError{"quant scratch buffer too small"};
-        k_im2col_quant_c32<<<((int)rows + 3) / 4, 128>>>(x, t, f, st, sf, pf, to, fo, (int)rows,
+        k_im2col_quant_c32<<<((int)rows + 3) / 4, 128, 0, g_stream>>>(x, t, f, st, sf, pf, to, fo, (int)rows,
                                                          e->scratch_q, e->scratch_s);
         CK(cudaGetLastError());
         quant_gemm_apply(e, A, lin, (int)rows, e->scratch_q, e->scratch_s, nullptr, 2,
@@ -2519,7 +2616,7 @@ static bool conv3(Encoder* e, Arena& A, const float* x, int t, int f, int cin, c
         int cols = 9 * cin;
         float* col = (float*)arena_alloc(A, (size_t)rows * cols * sizeof(float));
         long long ncol = rows * cols;
-        k_im2col_conv3<<<((ncol + 255) / 256), 256>>>(x, t, f, cin, st, sf, pf, to, fo, col);
+        k_im2col_conv3<<<((ncol + 255) / 256), 256, 0, g_stream>>>(x, t, f, cin, st, sf, pf, to, fo, col);
         CK(cudaGetLastError());
         /* linear + swoosh_r fused in epilogue, written straight into the computed rows */
         linear_apply_ex(e, A, lin, col, (int)rows, padded + (size_t)pad * fo * lin.n, nullptr, 2);
@@ -2543,6 +2640,7 @@ void* tinyasr_gpu_new(void) {
         Encoder* e = new Encoder();
         size_t cap = (size_t)768 << 20;
         CK(cudaMalloc((void**)&e->arena.base, cap));
+        if (!g_stream) CK(cudaStreamCreate(&g_stream));
         CK(cudaEventCreateWithFlags(&e->done_ev, cudaEventDisableTiming));
         e->arena.cap = cap;
         e->arena.used = 0;
@@ -2563,6 +2661,8 @@ void tinyasr_gpu_free(void* enc) {
         cudaEventSynchronize(e->done_ev);
         cudaEventDestroy(e->done_ev);
     }
+    if (e->graph_exec) cudaGraphExecDestroy(e->graph_exec);
+    if (e->graph) cudaGraphDestroy(e->graph);
     for (int i = 0; i < e->allocs.size(); ++i) cudaFree(e->allocs[i]);
     if (e->pin) cudaFreeHost(e->pin);
     if (e->arena.base) cudaFree(e->arena.base);
@@ -2732,13 +2832,56 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
             CK(cudaEventSynchronize(e->done_ev));
             e->async_pending = false;
         }
+        bool pf = cprof_on();
+        bool use_graph = graph_enabled() && !pf;
+        if (!use_graph || e->graph_t != t_feats || e->graph_lang != lang) {
+            if (e->graph_exec) { cudaGraphExecDestroy(e->graph_exec); e->graph_exec = nullptr; }
+            if (e->graph) { cudaGraphDestroy(e->graph); e->graph = nullptr; }
+            e->graph_t = t_feats;
+            e->graph_lang = lang;
+            e->graph_ready = false;
+        }
+        int p_t2 = conv_embed_t2(t_feats);
+        size_t feats_n = (size_t)t_feats * 80;
+        if (use_graph && e->graph_exec) {
+            /* Replay captured graph; only refresh the pinned upload staging bytes. */
+            Vec<int> st_np, ufirst;
+            Vec<size_t> uoff;
+            size_t pe_floats = 0;
+            for (int s = 0; s < n_stacks; ++s) {
+                int ds = e->stacks[s]->ds;
+                int tl = ds == 1 ? p_t2 : (p_t2 + ds - 1) / ds;
+                int np = tl > 0 ? 2 * tl - 1 : 0;
+                st_np.push(np);
+                int f = -1;
+                for (int j = 0; j < s; ++j)
+                    if (pe_by_stack[j] == pe_by_stack[s] && st_np[j] == np) { f = j; break; }
+                if (f >= 0) { ufirst.push(f); uoff.push(0); }
+                else { ufirst.push(s); uoff.push(pe_floats); pe_floats += (size_t)np * e->pos_dim; }
+            }
+            float* pin = ensure_pin(e, feats_n + pe_floats);
+            memcpy(pin, feats, feats_n * sizeof(float));
+            for (int s = 0; s < n_stacks; ++s) {
+                if (ufirst[s] == s) {
+                    size_t bytes = (size_t)st_np[s] * e->pos_dim * sizeof(float);
+                    if (bytes > 0 && pe_by_stack[s])
+                        memcpy(pin + feats_n + uoff[s], pe_by_stack[s], bytes);
+                }
+            }
+            CK(cudaGraphLaunch(e->graph_exec, g_stream));
+            CK(cudaEventRecord(e->done_ev, g_stream));
+            e->async_out = e->graph_out;
+            e->async_out_t = e->graph_out_t;
+            e->async_out_d = e->graph_out_d;
+            e->async_pending = true;
+            return 1;
+        }
+        bool want_capture = use_graph;
         e->arena.used = 0;
         Arena& A = e->arena;
-        bool pf = cprof_on();
         double pe_t0 = 0, p_emb = 0, p_stacks = 0, p_conc = 0, p_pe = 0;
         if (pf) { CK(cudaDeviceSynchronize()); pe_t0 = cnow_ms(); }
 
-        int p_t2 = conv_embed_t2(t_feats);
         size_t need_q = 0, need_s = 0;
         scratch_bounds(e, t_feats, p_t2, &need_q, &need_s);
         need_q += need_q / 8 + 256;
@@ -2749,7 +2892,6 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
         e->scratch_cap_s = need_s;
 
         /* Plan positional-encoding staging (deduplicated by pointer). */
-        size_t feats_n = (size_t)t_feats * 80;
         Vec<int> st_np;
         Vec<int> ufirst;
         Vec<size_t> uoff;
@@ -2774,7 +2916,8 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
         float* pin = ensure_pin(e, feats_n + pe_floats);
         memcpy(pin, feats, feats_n * sizeof(float));
         float* df = (float*)arena_alloc(A, feats_n * sizeof(float));
-        CK(cudaMemcpyAsync(df, pin, feats_n * sizeof(float), cudaMemcpyHostToDevice, 0));
+        if (want_capture) CK(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
+        CK(cudaMemcpyAsync(df, pin, feats_n * sizeof(float), cudaMemcpyHostToDevice, g_stream));
 
         /* embed */
         const DEmbed& em = e->embed;
@@ -2785,7 +2928,7 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
             if (to0 <= 0) throw CudaError{"conv0 failed"};
             x0 = (float*)arena_alloc(A, (size_t)to0 * 80 * 8 * sizeof(float));
             int pixels = to0 * 80;
-            k_conv3_c0<<<((pixels + 255) / 256), 256>>>(df, em.c0.wf, em.c0.bias, t_feats, to0, x0);
+            k_conv3_c0<<<((pixels + 255) / 256), 256, 0, g_stream>>>(df, em.c0.wf, em.c0.bias, t_feats, to0, x0);
             CK(cudaGetLastError());
             t0 = to0;
             f0 = 80;
@@ -2800,13 +2943,13 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
         int t_in = t2 + 6;
         long long y_elems = (long long)t2 * 19 * 128;
         float* y = (float*)arena_alloc(A, (size_t)y_elems * sizeof(float));
-        k_convnext_dw<<<((t2 + 1) / 2), 256>>>(x2, t2, em.dw_w, em.dw_b, y);
+        k_convnext_dw<<<((t2 + 1) / 2), 256, 0, g_stream>>>(x2, t2, em.dw_w, em.dw_b, y);
         CK(cudaGetLastError());
         int m19 = t2 * 19;
         float* h = linear_apply_ex(e, A, em.pw1, y, m19, nullptr, nullptr, 1);
         float* zb = linear_apply_ex(e, A, em.pw2, h, m19, nullptr, x2 + (size_t)3 * 19 * 128, 0);
         float* fin = linear_apply(e, A, em.out, zb, t2);
-        k_biasnorm_lang<<<t2, 128, 128 * sizeof(float)>>>(fin, em.norm_bias, t2, e->d0,
+        k_biasnorm_lang<<<t2, 128, 128 * sizeof(float), g_stream>>>(fin, em.norm_bias, t2, e->d0,
                                                           em.norm_scale,
                                                           e->lang_vec + (size_t)lang * e->d0);
         CK(cudaGetLastError());
@@ -2837,7 +2980,7 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
                 float* dp = (float*)arena_alloc(A, bytes > 0 ? bytes : sizeof(float));
                 if (bytes > 0)
                     CK(cudaMemcpyAsync(dp, pin + feats_n + uoff[s], bytes,
-                                       cudaMemcpyHostToDevice, 0));
+                                       cudaMemcpyHostToDevice, g_stream));
                 pe_dev.push(dp);
             }
         }
@@ -2852,7 +2995,7 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
             DStack* st = e->stacks[si];
             if (st->dim != cd) {
                 float* y2 = (float*)arena_alloc(A, (size_t)tc * st->dim * sizeof(float));
-                k_channel_convert<<<((tc * st->dim + 255) / 256), 256>>>(y2, cur, tc, cd, st->dim);
+                k_channel_convert<<<((tc * st->dim + 255) / 256), 256, 0, g_stream>>>(y2, cur, tc, cd, st->dim);
                 CK(cudaGetLastError());
                 cur = y2;
                 cd = st->dim;
@@ -2864,22 +3007,22 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
             } else {
                 int dt = (tc + ds - 1) / ds;
                 float* orig = (float*)arena_alloc(A, (size_t)tc * st->dim * sizeof(float));
-                k_copy_f32<<<((tc * st->dim + 255) / 256), 256>>>(orig, cur, (long long)tc * st->dim);
+                k_copy_f32<<<((tc * st->dim + 255) / 256), 256, 0, g_stream>>>(orig, cur, (long long)tc * st->dim);
                 CK(cudaGetLastError());
                 float* yd = (float*)arena_alloc(A, (size_t)dt * st->dim * sizeof(float));
-                k_downsample<<<((dt * st->dim + 255) / 256), 256>>>(cur, tc, st->dim, st->down,
+                k_downsample<<<((dt * st->dim + 255) / 256), 256, 0, g_stream>>>(cur, tc, st->dim, st->down,
                                                                     st->down_len, yd, dt);
                 CK(cudaGetLastError());
                 for (int li = 0; li < st->layers.size(); ++li)
                     run_layer(e, A, st->layers[li], yd, dt, pe_dev[si], e->pos_dim);
                 float* up = (float*)arena_alloc(A, (size_t)tc * st->dim * sizeof(float));
-                k_upsample_bypass<<<((tc * st->dim + 255) / 256), 256>>>(orig, yd, st->combine, up,
+                k_upsample_bypass<<<((tc * st->dim + 255) / 256), 256, 0, g_stream>>>(orig, yd, st->combine, up,
                                                                          tc, st->dim, ds);
                 CK(cudaGetLastError());
                 cur = up;
             }
             float* oc = (float*)arena_alloc(A, (size_t)tc * st->dim * sizeof(float));
-            k_copy_f32<<<((tc * st->dim + 255) / 256), 256>>>(oc, cur, (long long)tc * st->dim);
+            k_copy_f32<<<((tc * st->dim + 255) / 256), 256, 0, g_stream>>>(oc, cur, (long long)tc * st->dim);
             CK(cudaGetLastError());
             outs.push(oc);
         }
@@ -2907,20 +3050,31 @@ static int gpu_encode_async(Encoder* e, const float* feats, int t_feats, int lan
         for (int pi = 0; pi < pieces.size(); ++pi) {
             const Piece& pc = pieces[pi];
             int w = pc.b - pc.a;
-            k_copy_2d<<<((tc * w + 255) / 256), 256>>>(full, od, ooff, outs[pc.s],
+            k_copy_2d<<<((tc * w + 255) / 256), 256, 0, g_stream>>>(full, od, ooff, outs[pc.s],
                                                        e->stacks[pc.s]->dim, pc.a, w, tc);
             CK(cudaGetLastError());
             ooff += w;
         }
         int te = (tc + e->out_down_len - 1) / e->out_down_len;
         float* final_out = (float*)arena_alloc(A, (size_t)te * od * sizeof(float));
-        k_downsample<<<((te * od + 255) / 256), 256>>>(full, tc, od, e->out_down, e->out_down_len,
+        k_downsample<<<((te * od + 255) / 256), 256, 0, g_stream>>>(full, tc, od, e->out_down, e->out_down_len,
                                                        final_out, te);
         CK(cudaGetLastError());
         e->async_out = final_out;
         e->async_out_t = te;
         e->async_out_d = od;
-        CK(cudaEventRecord(e->done_ev, 0));
+        if (want_capture) {
+            cudaGraph_t g = nullptr;
+            CK(cudaStreamEndCapture(g_stream, &g));
+            CK(cudaGraphInstantiate(&e->graph_exec, g, 0));
+            cudaGraphDestroy(g);
+            e->graph = nullptr;
+            e->graph_out = final_out;
+            e->graph_out_t = te;
+            e->graph_out_d = od;
+            CK(cudaGraphLaunch(e->graph_exec, g_stream));
+        }
+        CK(cudaEventRecord(e->done_ev, g_stream));
         e->async_pending = true;
         if (pf) {
             CK(cudaDeviceSynchronize());

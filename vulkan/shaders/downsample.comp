@@ -7,16 +7,14 @@ layout(set = 0, binding = 2) buffer BO { float out_[]; };
 
 void main() {
     int t = pc.v[0], d = pc.v[1], ds = pc.v[2], dt = pc.v[3];
-    int n = int(dt) * int(d);
-    int i = int(gl_GlobalInvocationID.x);
-    if (i >= n) return;
-    int j = int(i / d);
-    int c = int(i - int(j) * d);
+    int c = int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x);
+    int j = int(gl_WorkGroupID.y);
+    if (j >= dt || c >= d) return;
     float acc = 0.0;
     for (int k = 0; k < ds; ++k) {
         int s = j * ds + k;
         if (s >= t) s = t - 1;
-        acc += w[k] * x[int(s) * d + c];
+        acc += w[k] * x[s * int(d) + c];
     }
-    out_[i] = acc;
+    out_[j * int(d) + c] = acc;
 }

@@ -7,10 +7,8 @@ layout(set = 0, binding = 1) buffer BS { float src[]; };
 void main() {
     int dstride = pc.v[0], dcol = pc.v[1], sstride = pc.v[2], scol = pc.v[3];
     int cols = pc.v[4], rows = pc.v[5];
-    int n = int(rows) * int(cols);
-    int i = int(gl_GlobalInvocationID.x);
-    if (i >= n) return;
-    int r = int(i / cols);
-    int c = int(i - int(r) * cols);
-    dst[int(r) * dstride + dcol + c] = src[int(r) * sstride + scol + c];
+    int c = int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x);
+    int r = int(gl_WorkGroupID.y);
+    if (r >= rows || c >= cols) return;
+    dst[r * dstride + dcol + c] = src[r * sstride + scol + c];
 }

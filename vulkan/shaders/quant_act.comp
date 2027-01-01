@@ -7,6 +7,14 @@ layout(set = 0, binding = 2) buffer BS { float s[]; };
 
 shared float sh[32];
 
+uint pack4(vec4 v, float inv) {
+    uint b0 = uint(quant_round(v.x * inv) & 255);
+    uint b1 = uint(quant_round(v.y * inv) & 255);
+    uint b2 = uint(quant_round(v.z * inv) & 255);
+    uint b3 = uint(quant_round(v.w * inv) & 255);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
 void main() {
     int m = pc.v[0], k = pc.v[1], g = pc.v[2], ng = pc.v[3];
     int tid = int(gl_LocalInvocationID.x);
@@ -48,6 +56,57 @@ void main() {
             int colword = c * (g >> 2) + lane;
             q[((colword >> 3) * m + row) * 8 + (colword & 7)] =
                 b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            if (lane == 0) s[c * m + row] = maxv / 127.0;
+        }
+        return;
+    }
+
+    if (nwords == 96 || nwords == 32) {
+        /* Fixed group sizes (384/128): cache every input value in registers so
+         * the input is read once, like CUDA's k_quant_act_fixed specializations. */
+        vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0);
+        vec4 v3 = vec4(0.0), v4 = vec4(0.0), v5 = vec4(0.0);
+        if (valid) {
+            int j = base + (lane << 2);
+            v0 = vec4(a[j + 0], a[j + 1], a[j + 2], a[j + 3]);
+            j += 64;
+            v1 = vec4(a[j + 0], a[j + 1], a[j + 2], a[j + 3]);
+            if (nwords == 96) {
+                j += 64; v2 = vec4(a[j + 0], a[j + 1], a[j + 2], a[j + 3]);
+                j += 64; v3 = vec4(a[j + 0], a[j + 1], a[j + 2], a[j + 3]);
+                j += 64; v4 = vec4(a[j + 0], a[j + 1], a[j + 2], a[j + 3]);
+                j += 64; v5 = vec4(a[j + 0], a[j + 1], a[j + 2], a[j + 3]);
+            }
+        }
+        float mx = 0.0;
+        if (valid) {
+            vec4 m0 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+            vec4 m1 = max(abs(v4), abs(v5));
+            mx = max(max(m0.x, m0.y), max(m0.z, m0.w));
+            if (nwords == 96) mx = max(mx, max(max(m1.x, m1.y), max(m1.z, m1.w)));
+        }
+        sh[hgrp * 16 + lane] = mx;
+        barrier();
+        for (int st = 8; st > 0; st >>= 1) {
+            if (lane < st) {
+                float o = sh[hgrp * 16 + lane + st];
+                if (o > sh[hgrp * 16 + lane]) sh[hgrp * 16 + lane] = o;
+            }
+            barrier();
+        }
+        if (valid) {
+            float maxv = sh[hgrp * 16 + 0];
+            float inv = maxv > 0.0 ? 127.0 / maxv : 0.0;
+            int cw = c * (g >> 2) + lane;
+            q[((cw >> 3) * m + row) * 8 + (cw & 7)] = pack4(v0, inv);
+            cw += 16;
+            q[((cw >> 3) * m + row) * 8 + (cw & 7)] = pack4(v1, inv);
+            if (nwords == 96) {
+                cw += 16; q[((cw >> 3) * m + row) * 8 + (cw & 7)] = pack4(v2, inv);
+                cw += 16; q[((cw >> 3) * m + row) * 8 + (cw & 7)] = pack4(v3, inv);
+                cw += 16; q[((cw >> 3) * m + row) * 8 + (cw & 7)] = pack4(v4, inv);
+                cw += 16; q[((cw >> 3) * m + row) * 8 + (cw & 7)] = pack4(v5, inv);
+            }
             if (lane == 0) s[c * m + row] = maxv / 127.0;
         }
         return;
